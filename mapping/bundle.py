@@ -482,7 +482,7 @@ def choose_anchors(res, wiring, max_sigma_mm=3.0, min_angle_deg=25.0, max_px=1.5
     return out
 
 
-def wiring_limits(leds, lines=((0, 300), (300, 600), (600, 800), (800, 1000)), pitch_mm=100.0, joint_mm=300.0,
+def wiring_limits(leds, lines=((0, 200), (200, 500), (500, 800), (800, 1000)), pitch_mm=100.0, joint_mm=300.0,
                   strand=100):
     """(i, i+1, max distance) for neighbouring LEDs on the same data line: the tree's
     wiring (docs: 100 mm within a strand, 300 mm across a strand joint)."""

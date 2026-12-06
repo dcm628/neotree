@@ -7,16 +7,16 @@
 // each, so frames go out without the CPU: it only packs the frame into a
 // buffer (~145us) and starts the DMA, with interrupts left enabled.
 //
-// Strings are sent in phases: strings 0+1 together, then 2+3 (15ms per
-// frame, ~65 fps max; 60 fps target). All 4 in parallel (9ms) glitched on
+// Strings are sent in phases: strings 1+2 (the 300s) together, then 0+3 (the
+// 200s) (15ms per frame, ~65 fps max; 60 fps target). All 4 in parallel (9ms) glitched on
 // the real tree - see docs/LED_OUTPUT.md before changing the grouping.
 //
 // Frame sequence on core0:
 //   led_output_prepare_frame(words);       // any time - fills the back buffer
 //   if (led_output_ready()) led_output_start_frame();
 
-// LEDs per string, in string_vec order: string 0 is LEDs 0-299 (GP2), string 1
-// 300-599 (GP5), string 2 600-799 (GP6), string 3 800-999 (GP7).
+// LEDs per string, in string_vec order: string 0 is LEDs 0-199 (GP2), string 1
+// 200-499 (GP5), string 2 500-799 (GP6), string 3 800-999 (GP7).
 const uint led_output_num_strings = 4;
 
 // core0, before launching core1: claims pio0 SMs 0-3 and 4 DMA channels -

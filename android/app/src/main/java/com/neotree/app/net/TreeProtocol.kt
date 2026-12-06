@@ -332,8 +332,8 @@ object TreeProtocol {
         return out
     }
 
-    /** LEDs per string, in order - strings 1-4 are LEDs 0-299, 300-599, 600-799, 800-999. */
-    val STRING_LENGTHS = intArrayOf(300, 300, 200, 200)
+    /** LEDs per string, in order - strings 1-4 are LEDs 0-199, 200-499, 500-799, 800-999. */
+    val STRING_LENGTHS = intArrayOf(200, 300, 300, 200)
 
     /**
      * Group updates (12 LEDs each) lighting each string in its own dim color:

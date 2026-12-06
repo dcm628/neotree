@@ -32,7 +32,7 @@ def radius_at(z):
     return float(np.interp(z, zs, rs))
 
 
-LINES = (300, 300, 200, 200)      # the real tree: data lines of 100-LED strands
+LINES = (200, 300, 300, 200)      # the real tree: data lines of 100-LED strands
 
 
 def make_tree(lines=LINES):

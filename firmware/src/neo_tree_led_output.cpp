@@ -13,9 +13,11 @@
 #include "neo_tree_protocol.hpp"
 
 static const uint string_pins[led_output_num_strings] = {2, 5, 6, 7};
-static const uint string_lengths[led_output_num_strings] = {300, 300, 200, 200};
+// 2026-12-06: 2-3-3-2 physical 100-LED strings (was 3-3-2-2): one string moved
+// from output 1 to the end of output 3, for the middle of the tree.
+static const uint string_lengths[led_output_num_strings] = {200, 300, 300, 200};
 static const uint total_leds = 1000;
-static_assert(300 + 300 + 200 + 200 == total_leds, "string lengths must cover every LED");
+static_assert(200 + 300 + 300 + 200 == total_leds, "string lengths must cover every LED");
 
 // WS2812s latch a frame once the data line has been low this long. 50us is
 // the original WS2812 spec; newer WS2812B parts need 280us - use a margin
@@ -32,21 +34,25 @@ static uint32_t frame_buffers[2][total_leds];
 static uint back_buffer = 0;
 
 static led_output_mode output_mode = led_output_mode::PARALLEL_DMA;
-// SDK GPIO defaults: slow slew, 4mA drive. No stagger. Strings 0+1 then 2+3
+// SDK GPIO defaults: slow slew, 4mA drive. No stagger. Strings 1+2 then 0+3
 // (see string_phase).
-static led_output_tuning_t tuning = {false, GPIO_DRIVE_STRENGTH_4MA, 0, 0b01010000};
+static led_output_tuning_t tuning = {false, GPIO_DRIVE_STRENGTH_4MA, 0, 0b01000001};
 static uint32_t stagger_cycles = 0;
 static bool frame_in_flight = false;
 static bool stall_flags_armed = false;
 static bool midframe_armed = false;
 // Phase of each string (0-3); strings sharing a phase are sent together.
-// Default: strings 0+1 (GP2, GP5) together, then strings 2+3 (GP6, GP7) -
-// 15ms per frame. With all 4 in parallel (9ms) strings 2 and 3 glitched
-// visibly on the tree (2026-09-24), although every SM's FIFO stayed fed
-// (zero underflows/overflows) and each pin's bitstream was identical to the
-// clean sequential modes; offsetting their starts by 300ns only reduced it.
-// These two pairs are clean together with no offset.
-static uint8_t string_phase[led_output_num_strings] = {0, 0, 1, 1};
+// Default: strings 1+2 (GP5, GP6, the two 300-LED strings) together, then
+// strings 0+3 (GP2, GP7, the two 200s) - 9 + 6 = 15ms per frame. Pairing the
+// longest together keeps the frame short: 0+1 then 2+3 would be 9 + 9 =
+// 18ms with these lengths.
+// With all 4 in parallel (9ms) strings 2 and 3 glitched visibly on the tree
+// (2026-09-24), although every SM's FIFO stayed fed (zero underflows/
+// overflows) and each pin's bitstream was identical to the clean sequential
+// modes; offsetting their starts by 300ns only reduced it. The old pairs
+// 0+1 and 2+3 were clean together; 1+2 and 0+3 are new as of 2026-12-06 -
+// if they glitch, LED_OUTPUT_TUNING can set any other phase map live.
+static uint8_t string_phase[led_output_num_strings] = {1, 0, 0, 1};
 static uint current_phase = 0;
 static uint32_t phase_strings = 0;   // bit s set = string s is in the current phase
 static uint64_t phase_started_us = 0;

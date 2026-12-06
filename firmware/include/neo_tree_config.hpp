@@ -64,6 +64,9 @@ void print_pos_config(uint16_t string_position_in);
 // hold a valid config yet (e.g. first boot ever, or a mismatched struct
 // version). Call once at startup, before anything reads posConfigData.
 void load_pos_config_from_flash();
+// Whether the positions in use came from flash (true) or the compiled-in
+// header (false) - for the status report.
+extern volatile bool pos_config_from_flash;
 // Overwrites BOTH the RAM working copy and the persisted flash config with
 // the compiled-in default (mapping/generate_pos_config_header.py) -
 // triggered by the RESET_POS_CONFIG_TO_DEFAULT serial command. The

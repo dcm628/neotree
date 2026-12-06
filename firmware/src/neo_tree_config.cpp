@@ -42,6 +42,8 @@ static const neo_tree_pos_config_data* flash_config_ptr()
         XIP_BASE + CONFIG_FLASH_TARGET_OFFSET);
 }
 
+volatile bool pos_config_from_flash = false;
+
 void load_pos_config_from_flash()
 {
     const neo_tree_pos_config_data* flash_data = flash_config_ptr();
@@ -53,11 +55,13 @@ void load_pos_config_from_flash()
         flash_data->max_pos_index == max_led_config_size)
     {
         posConfigData = *flash_data;
+        pos_config_from_flash = true;
         printf("loaded LED position config from flash\n");
     }
     else
     {
         posConfigData = get_default_tree_pos_config_data();
+        pos_config_from_flash = false;
         printf("no valid LED position config in flash - using defaults\n");
     }
 }
@@ -189,6 +193,7 @@ bool reset_pos_config_to_default()
     printf("reset_pos_config_to_default: overwriting flash + RAM with compiled-in default\n");
     posConfigData = get_default_tree_pos_config_data();
     write_flash_pos_config_raw(posConfigData);
+    pos_config_from_flash = true;   // flash now holds the compiled-in default
 
     const neo_tree_pos_config_data* flash_data = flash_config_ptr();
     bool write_success = (flash_data->config_header.type_id == config_type::string_position &&

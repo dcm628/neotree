@@ -7,6 +7,7 @@
 #include "lwip/stats.h"
 
 #include "neo_tree_clock.hpp"
+#include "neo_tree_config.hpp"
 #include "neo_tree_command_queue.hpp"
 #include "neo_tree_event_log.hpp"
 #include "neo_tree_engine.hpp"
@@ -129,14 +130,14 @@ static size_t build_locked(char *out, size_t cap)
     led_output_tuning_t tuning = led_output_get_tuning();
     j.raw(",\"led\":{\"target_fps\":%u,\"frames\":%u,\"prepare_us\":%u,\"output_us\":%u,\"max_output_us\":%u,"
           "\"mode\":%u,\"stagger_ns\":%u,\"phases\":[%u,%u,%u,%u],\"underflows\":[%u,%u,%u,%u],"
-          "\"overflows\":[%u,%u,%u,%u]}",
+          "\"overflows\":[%u,%u,%u,%u],\"positions\":\"%s\"}",
           (unsigned)target_loop_rate, (unsigned)led.frames, (unsigned)led.last_prepare_us,
           (unsigned)led.last_output_us, (unsigned)led.max_output_us, (unsigned)led_output_get_mode(),
           (unsigned)tuning.stagger_ns, tuning.phase_map & 3u, (tuning.phase_map >> 2) & 3u,
           (tuning.phase_map >> 4) & 3u, (tuning.phase_map >> 6) & 3u, (unsigned)led.underflows_total[0],
           (unsigned)led.underflows_total[1], (unsigned)led.underflows_total[2], (unsigned)led.underflows_total[3],
           (unsigned)led.overflows_total[0], (unsigned)led.overflows_total[1], (unsigned)led.overflows_total[2],
-          (unsigned)led.overflows_total[3]);
+          (unsigned)led.overflows_total[3], pos_config_from_flash ? "flash" : "header");
 
     static engine_host_stats_t eng;   // static (as below): this runs in lwIP's IRQ on core1
     eng = engine_host_stats();
