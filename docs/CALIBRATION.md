@@ -307,6 +307,23 @@ On sweeps 21-23 (all with `--redetect relaxed_p20`):
   the constraint. Emitter to emitter, neighbours run up to ~140 mm (95%).
   The fit with the board barely moves with or without the constraint, so the
   board is holding the scale.
+- Only the most certain LEDs (`--core`): each LED's live detections
+  within 1 px, from 2+ (or 3+) stations, placed to within 2 mm. The cameras are
+  refitted on those alone, then compared with the full fit on the same LEDs:
+
+| Core | LEDs | LED RMS | Size vs full fit | Stand-off | Focal lengths | Baselines |
+|---|---|---|---|---|---|---|
+| 3+ stations, board | 75 | 0.50 px | +0.35% | 2023 mm | 931-950 | 577-579 |
+| 3+ stations, no board | 79 | 0.43 px | +0.96% | 2011 mm | 925-948 | 575-579 (fixed) |
+| 2+ stations, board | 118 | 0.49 px | +0.35% | 2023 mm | 932-950 | 577-579 |
+| 2+ stations, no board | 134 | 0.42 px | +0.89% | 2006 mm | 924-949 | 575-579 (fixed) |
+
+  Without the board, the best LEDs settle on the board-only calibration's own
+  focal lengths (930-951). So the scale agrees three ways (board, best LEDs,
+  all LEDs) within ~1%, and the full fit isn't being dragged by weak
+  sightings. Random halves of the core mostly can't be solved: too few of the
+  best LEDs are shared between stations to place all six. Only 2,200 of the
+  5,100 sightings are live detections.
 - The 2.3 m stand-off still disagrees with both (2.0 m). A tape measure at
   the S5/S6 pylons would confirm the absolute scale.
 - For the board to decide this on its own, without the LEDs: an intrinsics

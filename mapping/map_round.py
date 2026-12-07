@@ -234,6 +234,66 @@ def scale_report(b, res, rigs, pts, standoff):
           f"100 mm, {np.mean(steps > 110):.0%} over 110, {np.mean(steps > 120):.0%} over 120")
 
 
+def similarity_scale(P, Q):
+    """Scale that best maps point set P onto Q (after centring and rotation)."""
+    Pc, Qc = P - P.mean(0), Q - Q.mean(0)
+    return float(np.sqrt((Qc ** 2).sum() / (Pc ** 2).sum()))
+
+
+def core_check(args, rigs, station_rigs, labels, obs, n_live, b, res, sig, opts):
+    """Scale from only the most certain LEDs: refit on them alone, then on two random halves."""
+    live_keys = set(zip(obs.station[:n_live].tolist(), obs.cam[:n_live].tolist(), obs.led[:n_live].tolist()))
+    r = b._residuals(b.x, np.ones(len(b.mask), bool))[:2 * len(b.mask)].reshape(-1, 2)
+    err = np.linalg.norm(r, axis=1)
+    o = b.obs
+    # Per LED, only its live detections that fit within core_px; the LED counts if
+    # those still come from core_stations stations and the full fit placed it well.
+    good = np.array([(st, c, l) in live_keys for st, c, l in zip(o.station.tolist(), o.cam.tolist(), o.led.tolist())])
+    good &= err <= args.core_px
+    funnel = defaultdict(int)
+    core = []
+    for l in res.points:
+        m = good & (o.led == l)
+        n_st = len(set(o.station[m].tolist()))
+        funnel["placed"] += 1
+        if n_st >= 2:
+            funnel["2+ stations, live, in tolerance"] += 1
+        if n_st >= args.core_stations:
+            funnel[f"{args.core_stations}+ stations, live, in tolerance"] += 1
+            if sig[l] <= args.core_sigma_mm:
+                core.append(l)
+    print("\ncore funnel: " + ", ".join(f"{k} {v}" for k, v in funnel.items()) + f", sigma <= {args.core_sigma_mm} mm {len(core)}")
+    print(f"core: {len(core)} LEDs, each from only its live sightings within {args.core_px} px")
+    full = np.array([res.points[l] for l in core])
+
+    def fit(leds, label):
+        keep = np.isin(o.led, leds) & good
+        sub = bundle.Observations(o.station[keep], o.cam[keep], o.led[keep], o.uv[keep])
+        bc = bundle.Bundle(rigs, station_rigs, sub, **opts)
+        rc = bc.solve()
+        P = np.array([rc.points[l] for l in leds if l in rc.points])
+        Q = np.array([res.points[l] for l in leds if l in rc.points])
+        k = similarity_scale(Q, P)    # this fit's size relative to the full fit's, same LEDs
+        bl = [np.linalg.norm(rigs[n].T_rel + rc.rig_T_delta[n]) for n in sorted(rigs)]
+        f = sorted({rig_serials(kk[0])[1 + kk[1]]: v[0] for kk, v in rc.intrinsics.items()}.items())
+        extra = f", board {rc.board_rms_px:.2f} px" if rc.board_rms_px is not None else ""
+        print(f"  {label}: {len(P)} LEDs, RMS {rc.rms_px:.2f} px{extra}; size vs full fit {k - 1:+.2%}; baselines "
+              f"{min(bl):.1f}-{max(bl):.1f} mm; f " + ", ".join(f"{sid[:4]} {v:.0f}" for sid, v in f))
+        return bc, rc, k
+
+    bc, rc, k = fit(core, "core alone")
+    Rt, origin, standoff = tree_frame(bc, rc, labels)
+    rng = np.random.default_rng(1)
+    for h in range(args.core_splits):
+        perm = rng.permutation(core)
+        half = len(perm) // 2
+        for part, leds in (("a", perm[:half]), ("b", perm[half:])):
+            try:
+                fit(sorted(leds.tolist()), f"random half {h + 1}{part}")
+            except ValueError as e:
+                print(f"  random half {h + 1}{part}: can't be solved ({e})")
+
+
 # ---------------------------------------------------------------- solve
 def tree_frame(b, res, labels):
     """World (first station's bottom camera) -> tree frame: rotation, origin."""
@@ -490,6 +550,9 @@ def cmd_solve(args):
         print(f"  {k[0].split(':')[0]}:{k[0].split(':')[1]} {'top' if k[1] else 'bottom'}: "
               f"f {v[0]:.0f} (board {base[0]:.0f}), c ({v[2]:.0f}, {v[3]:.0f}) (board {base[2]:.0f}, {base[3]:.0f})")
 
+    if args.core:
+        core_check(args, rigs, station_rigs, labels, obs, n_live, b, res, sig, opts)
+        return
     Rt, origin, standoff = tree_frame(b, res, labels)
     pts = {l: Rt @ (p - origin) for l, p in res.points.items()}
     good = filter_points(pts, sig, args.max_sigma, args.max_radius)
@@ -555,6 +618,13 @@ def main():
     s.add_argument("--share-intrinsics", action="store_true",
                    help="one set of intrinsics per physical camera (serial + focus) across setups")
     s.add_argument("--no-write", action="store_true", help="report only: no CSV, header or DB row")
+    s.add_argument("--core", action="store_true",
+                   help="report only: refit the cameras on the most certain LEDs alone (and random halves of them) "
+                        "and compare the map's size with the full fit")
+    s.add_argument("--core-stations", type=int, default=3)
+    s.add_argument("--core-px", type=float, default=1.0)
+    s.add_argument("--core-sigma-mm", type=float, default=2.0)
+    s.add_argument("--core-splits", type=int, default=2)
     s.add_argument("--wire-limit-mm", type=float, default=100.0,
                    help="soft limit on neighbouring LEDs' distance (emitter to emitter: the 100 mm of wire plus "
                         "each LED's offset from it); 0 = no wiring constraint")
