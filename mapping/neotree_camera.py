@@ -147,6 +147,19 @@ def set_camera_settings(captures, width=1920, height=1080, exposure=666, gain=25
         cap.set(cv2.CAP_PROP_GAIN, gain)
         cap.set(cv2.CAP_PROP_AUTOFOCUS, 0)
         cap.set(cv2.CAP_PROP_FOCUS, focus)
+        # Auto white balance was still on (2026-12-06, v4l2-ctl): the channel
+        # gains drifted/oscillated for most of a second after a big lighting
+        # change, so saved frames' brightness and colour weren't comparable.
+        # Fixed at the camera's default 4000 K.
+        cap.set(cv2.CAP_PROP_AUTO_WB, 0)
+        cap.set(cv2.CAP_PROP_WB_TEMPERATURE, 4000)
+
+    # Again, once auto-WB is definitely off: seen 2026-12-06 that one camera
+    # kept its last auto value (2822 K) when the temperature came straight
+    # after the auto-off.
+    for cap in captures:
+        cap.set(cv2.CAP_PROP_WB_TEMPERATURE, 4001)
+        cap.set(cv2.CAP_PROP_WB_TEMPERATURE, 4000)
 
     # Print the current settings to verify (optional)
     for idx, cap in enumerate(captures):
@@ -163,6 +176,7 @@ def set_camera_settings(captures, width=1920, height=1080, exposure=666, gain=25
         print(f"Camera {idx}: Width={actual_width}, Height={actual_height}, FPS={actual_fps}, "
               f"AutoExposure={actual_auto_exposure}, Exposure={actual_exposure}, "
               f"Gain={actual_gain}, AutoFocus={actual_autofocus}, Focus={actual_focus}, "
+              f"AutoWB={cap.get(cv2.CAP_PROP_AUTO_WB)}, WB={cap.get(cv2.CAP_PROP_WB_TEMPERATURE)}, "
               f"FOURCC={actual_fourcc_str}")
 
 def drain_for(caps, duration_s):
@@ -246,6 +260,49 @@ def drain_until_live(caps, max_duration_s=1.0, live_threshold_s=0.012, consecuti
                     live[id(cap)] = True
             else:
                 streaks[id(cap)] = 0
+    return live
+
+
+_drain_pool = None
+
+
+def _drain_one_by_grab(cap, max_duration_s, live_threshold_s, consecutive_needed):
+    """One camera's drain, timing grab() (dequeue only, no MJPEG decode): a
+    buffered frame returns in ~1 ms and a live one blocks for ~a frame period,
+    so decode time (~10 ms on the Pi, more when 4 threads compete) can't
+    blur the two the way it does with read()."""
+    deadline = time.time() + max_duration_s
+    streak = 0
+    while time.time() < deadline:
+        t0 = time.time()
+        cap.grab()
+        if time.time() - t0 >= live_threshold_s:
+            streak += 1
+            if streak >= consecutive_needed:
+                return {id(cap): True}
+        else:
+            streak = 0
+    return {id(cap): False}
+
+
+def drain_until_live_parallel(caps, max_duration_s=1.0, live_threshold_s=0.030, consecutive_needed=2):
+    """
+    drain_until_live with each camera drained on its own thread, so the wait
+    is the slowest camera's rather than the sum of all of them (4 cameras at
+    10 fps: ~0.8 s round-robin vs ~0.25 s in parallel). Each camera's read
+    latency is measured on its own, without the other cameras' reads
+    interleaved. The cameras stream continuously either way, so USB traffic
+    is unchanged - this only changes who waits for which buffer.
+    """
+    global _drain_pool
+    if _drain_pool is None:
+        from concurrent.futures import ThreadPoolExecutor
+        _drain_pool = ThreadPoolExecutor(max_workers=8)
+    futures = [_drain_pool.submit(_drain_one_by_grab, cap, max_duration_s, live_threshold_s, consecutive_needed)
+               for cap in caps]
+    live = {}
+    for f in futures:
+        live.update(f.result())
     return live
 
 

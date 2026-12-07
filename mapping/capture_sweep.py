@@ -46,10 +46,15 @@ Usage (venv active):
         --pylon-b-top 4 --pylon-b-bottom 6 --notes "first full sweep, tree front"
 """
 import argparse
+import datetime
+import statistics
 import time
 from concurrent.futures import ThreadPoolExecutor
 
 import cv2
+
+import neotree_net
+import sweep_images
 
 import neotree_camera as neocam
 import neotree_serial as neoser
@@ -61,6 +66,9 @@ import sweep_db
 # latency between a serial command landing and the next periodic
 # write_string() refresh actually pushing it to the physical LEDs.
 LED_REFRESH_MARGIN_S = 0.029
+
+# Set from --parallel-drain in main(): neocam.drain_until_live_parallel or neocam.drain_until_live.
+DRAIN = neocam.drain_until_live
 
 
 def compute_min_dwell_s(exposure_v4l2_units, fps, num_cameras=1,
@@ -171,7 +179,8 @@ def capture_background_frames(pylon):
 
 
 def capture_centroid_with_retry(cap, background, retries, threshold_value, retry_delay_s,
-                                 retry_on_zero_blobs, retry_on_ambiguous, average_samples=1):
+                                 retry_on_zero_blobs, retry_on_ambiguous, average_samples=1,
+                                 on_frame=None):
     """
     Retries only when it's plausibly worth it, instead of always burning
     the full retry budget:
@@ -204,18 +213,25 @@ def capture_centroid_with_retry(cap, background, retries, threshold_value, retry
     detections entirely), and averaging several genuinely-fresh
     independent samples directly reduces that, regardless of its root
     cause (compression noise, residual exposure jitter, etc.).
+
+    on_frame(frame, tag): called with every frame read (tag 'a<attempt>s<sample>'),
+    so the sweep can keep them all for re-processing later.
     """
     blob_count, blob_area = 0, 0.0
     attempt = 0
     for attempt in range(1, retries + 1):
         frame = neocam.capture_frame(cap)
+        if on_frame:
+            on_frame(frame, f"a{attempt}s0")
         if frame is not None:
             cx, cy, blob_count, blob_area = neocam.find_single_blob_centroid(
                 frame, background=background, threshold_value=threshold_value)
             if cx is not None:
                 cxs, cys, areas = [cx], [cy], [blob_area]
-                for _ in range(average_samples - 1):
+                for k in range(1, average_samples):
                     extra_frame = neocam.capture_frame(cap)
+                    if on_frame:
+                        on_frame(extra_frame, f"a{attempt}s{k}")
                     if extra_frame is None:
                         continue
                     ecx, ecy, ecount, earea = neocam.find_single_blob_centroid(
@@ -234,14 +250,70 @@ def capture_centroid_with_retry(cap, background, retries, threshold_value, retry
 
 
 def capture_pylon_lit(pylon, top_bg, bottom_bg, retries, threshold_value, retry_delay_s,
-                       retry_on_zero_blobs, retry_on_ambiguous, average_samples=1):
+                       retry_on_zero_blobs, retry_on_ambiguous, average_samples=1,
+                       saver=None, led=0, level=255):
     """Runs in a worker thread - one pylon's top+bottom capture+retry for the currently-lit LED."""
     results = {}
     for pos, cap, bg in (("top", pylon["top_cap"], top_bg), ("bottom", pylon["bottom_cap"], bottom_bg)):
+        on_frame = None
+        if saver is not None:
+            camera = f"{pylon['pylon_id']}_{pos}"
+            on_frame = lambda frame, tag, camera=camera: saver.save(camera, f"led{led:04d}_L{level:03d}_{tag}", frame)
         results[pos] = capture_centroid_with_retry(
             cap, bg, retries, threshold_value, retry_delay_s, retry_on_zero_blobs, retry_on_ambiguous,
-            average_samples)
+            average_samples, on_frame=on_frame)
     return results
+
+
+def peak_near(frame, background, cx, cy, half=20):
+    """Brightest pixel (grey, background subtracted) within +-half px of
+    (cx, cy) - how bright an LED found at full level looks at another level."""
+    if frame is None or background is None:
+        return None
+    h, w = frame.shape[:2]
+    x0, x1 = max(0, int(cx) - half), min(w, int(cx) + half + 1)
+    y0, y1 = max(0, int(cy) - half), min(h, int(cy) + half + 1)
+    g = cv2.cvtColor(frame[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY)
+    b = cv2.cvtColor(background[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY)
+    return int(cv2.subtract(g, b).max())
+
+
+def capture_extra_levels(pylons, all_caps, i, levels, samples, backgrounds, found, saver,
+                         max_dwell_s, level_peaks):
+    """Re-lights LED i at each extra (dimmer) level and saves `samples`
+    frames per camera. A full-white LED saturates into a big blob (median
+    ~140 px, 90th percentile ~960 px in sweep 18), and its centroid is
+    pulled by glow and reflections off the branches; a dim frame of the same
+    LED gives a tight, unsaturated spot to centroid later. Records the peak
+    brightness near each full-level detection, to show whether a level is
+    still saturating or too faint."""
+    for level in levels:
+        neoser.write_tree_single_led(neoser.ser, 1, i, level, level, level)
+        time.sleep(LED_REFRESH_MARGIN_S)
+        DRAIN(all_caps, max_duration_s=max_dwell_s)
+        for pylon in pylons:
+            top_bg, bottom_bg = backgrounds[pylon["pylon_id"]]
+            for pos, cap, bg in (("top", pylon["top_cap"], top_bg), ("bottom", pylon["bottom_cap"], bottom_bg)):
+                camera = f"{pylon['pylon_id']}_{pos}"
+                for k in range(samples):
+                    frame = neocam.capture_frame(cap)
+                    saver.save(camera, f"led{i:04d}_L{level:03d}_s{k}", frame)
+                    if k == 0 and (camera in found):
+                        peak = peak_near(frame, bg, *found[camera])
+                        if peak is not None:
+                            level_peaks.setdefault(level, []).append(peak)
+
+
+def level_report(level_peaks):
+    parts = []
+    for level in sorted(level_peaks):
+        peaks = level_peaks[level]
+        if peaks:
+            sat = sum(1 for p in peaks if p >= 250) / len(peaks)
+            faint = sum(1 for p in peaks if p < 40) / len(peaks)
+            parts.append(f"L{level}: median peak {statistics.median(peaks):.0f}, "
+                         f"saturated {sat:.0%}, faint(<40) {faint:.0%} (n={len(peaks)})")
+    return "; ".join(parts)
 
 
 def compute_led_positions(conn, start_led, count, gap_fill, max_cov_trace):
@@ -276,7 +348,8 @@ def record_pylon_observations(conn, sweep_id, pylon, i, obs_raw, pixel_sigma_px)
 
 def run_sweep(conn, sweep_id, pylons, led_positions, max_dwell_s, max_background_dwell_s,
               retries, pixel_sigma_px, threshold_value, retry_delay_s,
-              retry_on_zero_blobs, retry_on_ambiguous, threaded=False, average_samples=1):
+              retry_on_zero_blobs, retry_on_ambiguous, threaded=False, average_samples=1,
+              saver=None, levels=(255,), level_samples=2):
     # threaded=True parallelizes the per-pylon background/lit captures
     # (one worker per pylon) across the shared serial commands (all-off,
     # single-LED-on), which stay strictly sequential since there's only
@@ -305,20 +378,27 @@ def run_sweep(conn, sweep_id, pylons, led_positions, max_dwell_s, max_background
     total = len(led_positions)
     all_caps = [cap for p in pylons for cap in (p["top_cap"], p["bottom_cap"])]
     executor = ThreadPoolExecutor(max_workers=len(pylons)) if threaded else None
+    saver = saver or sweep_images.NullSaver()
+    level = levels[0]
+    extra_levels = list(levels[1:])
+    level_peaks = {}
     try:
         for walked, i in enumerate(led_positions, start=1):
             neoser.write_tree_all_led(neoser.ser, 3, 0, 0, 0)
             time.sleep(LED_REFRESH_MARGIN_S)
-            neocam.drain_until_live(all_caps, max_duration_s=max_background_dwell_s)
+            DRAIN(all_caps, max_duration_s=max_background_dwell_s)
             if threaded:
                 bg_futures = {p["pylon_id"]: executor.submit(capture_background_frames, p) for p in pylons}
                 backgrounds = {pid: f.result() for pid, f in bg_futures.items()}
             else:
                 backgrounds = {p["pylon_id"]: capture_background_frames(p) for p in pylons}
+            for pid, (top_bg, bottom_bg) in backgrounds.items():
+                saver.save(f"{pid}_top", f"led{i:04d}_bg", top_bg)
+                saver.save(f"{pid}_bottom", f"led{i:04d}_bg", bottom_bg)
 
-            neoser.write_tree_single_led(neoser.ser, 1, i, 255, 255, 255)
+            neoser.write_tree_single_led(neoser.ser, 1, i, level, level, level)
             time.sleep(LED_REFRESH_MARGIN_S)
-            neocam.drain_until_live(all_caps, max_duration_s=max_dwell_s)
+            DRAIN(all_caps, max_duration_s=max_dwell_s)
 
             if threaded:
                 lit_futures = {}
@@ -326,20 +406,35 @@ def run_sweep(conn, sweep_id, pylons, led_positions, max_dwell_s, max_background
                     top_bg, bottom_bg = backgrounds[pylon["pylon_id"]]
                     lit_futures[pylon["pylon_id"]] = executor.submit(
                         capture_pylon_lit, pylon, top_bg, bottom_bg, retries, threshold_value,
-                        retry_delay_s, retry_on_zero_blobs, retry_on_ambiguous, average_samples)
+                        retry_delay_s, retry_on_zero_blobs, retry_on_ambiguous, average_samples,
+                        saver, i, level)
+                obs_by_pylon = {}
                 for pylon in pylons:
                     obs_raw = lit_futures[pylon["pylon_id"]].result()
+                    obs_by_pylon[pylon["pylon_id"]] = obs_raw
                     record_pylon_observations(conn, sweep_id, pylon, i, obs_raw, pixel_sigma_px)
             else:
+                obs_by_pylon = {}
                 for pylon in pylons:
                     top_bg, bottom_bg = backgrounds[pylon["pylon_id"]]
                     obs_raw = capture_pylon_lit(pylon, top_bg, bottom_bg, retries, threshold_value,
                                                  retry_delay_s, retry_on_zero_blobs, retry_on_ambiguous,
-                                                 average_samples)
+                                                 average_samples, saver, i, level)
+                    obs_by_pylon[pylon["pylon_id"]] = obs_raw
                     record_pylon_observations(conn, sweep_id, pylon, i, obs_raw, pixel_sigma_px)
 
-            if walked % 100 == 0 or walked == total:
-                print(f"  {walked}/{total} LEDs walked (position {i})")
+            if extra_levels:
+                found = {f"{pid}_{pos}": (o[0], o[1]) for pid, obs_raw in obs_by_pylon.items()
+                         for pos, o in obs_raw.items() if o[0] is not None}
+                capture_extra_levels(pylons, all_caps, i, extra_levels, level_samples, backgrounds,
+                                     found, saver, max_dwell_s, level_peaks)
+
+            if walked % 100 == 0 or walked == total or walked == 20:
+                saved_gb = getattr(saver, "bytes", 0) / 1e9
+                print(f"  {walked}/{total} LEDs walked (position {i})"
+                      + (f", images {saved_gb:.1f} GB (~{saved_gb / walked * total:.0f} GB for the sweep)"
+                         if saved_gb else "")
+                      + (f"  [{level_report(level_peaks)}]" if level_peaks else ""))
     finally:
         if executor:
             executor.shutdown(wait=True)
@@ -352,6 +447,54 @@ def print_summary(conn, sweep_id, led_count):
         print(f"  pylon {pylon_id}: solved={counts['solved']} "
               f"partial(1 camera only)={counts['partial_one_camera']} "
               f"no_centroid={counts['no_centroid']}")
+
+
+def preflight_tree(host):
+    """Sweep writes go to the Canvas, so the tree must be showing just the
+    Canvas with the lights on - otherwise a running scene or an off timer
+    silently ruins the sweep. Best-effort: warns if the tree can't be reached."""
+    try:
+        tree = neotree_net.connect(host, timeout=3.0)
+        status = tree.get_status()
+    except Exception as e:
+        print(f"WARNING: couldn't check the tree over WiFi at {host} ({e}) - make sure the lights are "
+              f"on and the scene is just Colors")
+        return
+    scene = status.get("scene", {})
+    modes = [slot.get("mode") for slot in scene.get("slots", []) if slot.get("mode")]
+    problems = []
+    if not status.get("lights_on", True):
+        problems.append("the lights are OFF")
+    if modes != ["canvas"]:
+        problems.append(f"the scene is {modes}, not just the Canvas (Colors)")
+    if scene.get("show"):
+        problems.append(f"a show is playing ({scene['show']})")
+    schedule = tree.schedule()
+    if any(t.get("on") for t in schedule.get("timers", [])):
+        problems.append("an on/off timer is enabled - it could switch the lights off mid-sweep")
+    if any(e.get("on") for e in schedule.get("events", [])):
+        problems.append("a scheduled event is enabled - it could start a scene mid-sweep")
+    if problems:
+        print("\n*** TREE NOT READY: " + "; ".join(problems) + " ***")
+        if input("Continue anyway? [y/N]: ").strip().lower() != "y":
+            raise SystemExit(1)
+    else:
+        print(f"Tree ready: lights on, scene = Colors only, no timers ({status['fw']['build']})")
+
+
+def capture_tree_frames(pylons, saver, max_dwell_s, dim_level=16):
+    """One frame per camera of the tree with all LEDs off, and one with every
+    LED on dim - a cheap record of the whole (undecorated) tree from each
+    station, for finding the trunk/silhouette later."""
+    all_caps = [cap for p in pylons for cap in (p["top_cap"], p["bottom_cap"])]
+    for name, value in (("tree_off", 0), ("tree_dim", dim_level)):
+        neoser.write_tree_all_led(neoser.ser, 3, value, value, value)
+        time.sleep(LED_REFRESH_MARGIN_S)
+        DRAIN(all_caps, max_duration_s=max_dwell_s)
+        for pylon in pylons:
+            for pos in ("top", "bottom"):
+                saver.save(f"{pylon['pylon_id']}_{pos}", name, neocam.capture_frame(pylon[f"{pos}_cap"]))
+    neoser.write_tree_all_led(neoser.ser, 3, 0, 0, 0)
 
 
 def main():
@@ -427,7 +570,28 @@ def main():
     parser.add_argument('--station-a', default=None, help="where pylon A stands, e.g. S1 (for the record)")
     parser.add_argument('--station-b', default=None, help="where pylon B stands, e.g. S4")
     parser.add_argument('--calib-dir', default=geom.DEFAULT_CALIBRATION_DIR)
+    parser.add_argument('--levels', default="255,32",
+                        help="LED brightness levels (white, 0-255), comma separated. The FIRST is the "
+                             "detection level whose centroids go to the DB, as before; each extra level "
+                             "re-lights the same LED and only saves frames (a dim, unsaturated spot to "
+                             "centroid later). e.g. 255 (no dim pass), 255,32, 255,64,16")
+    parser.add_argument('--level-samples', type=int, default=2,
+                        help="frames saved per camera at each extra level")
+    parser.add_argument('--image-root', default=sweep_images.DEFAULT_IMAGE_ROOT,
+                        help="where sweep_<id>/ image folders go")
+    parser.add_argument('--no-save-images', action='store_true',
+                        help="don't keep the camera frames (centroids only, as before)")
+    parser.add_argument('--parallel-drain', action=argparse.BooleanOptionalAction, default=True,
+                        help="wait for each camera's fresh frame on its own thread (default) instead of "
+                             "round-robin - ~3x faster per LED state change with 4 cameras")
+    parser.add_argument('--tree-host', default="192.168.0.213",
+                        help="the tree's address, for the pre-flight check over WiFi")
     args = parser.parse_args()
+    global DRAIN
+    DRAIN = neocam.drain_until_live_parallel if args.parallel_drain else neocam.drain_until_live
+    levels = [int(v) for v in args.levels.split(",") if v.strip()]
+    if not levels or any(not 1 <= v <= 255 for v in levels):
+        parser.error("--levels must be 1-255")
 
     pylon_args = {
         "A": (args.pylon_a_top, args.pylon_a_bottom),
@@ -441,6 +605,7 @@ def main():
     if not requested:
         parser.error("at least one pylon (--pylon-a-top/--pylon-a-bottom) is required")
 
+    preflight_tree(args.tree_host)
     error = neoser.open_neotree_serial('/dev/ttyACM0', baudrate=115200)
     if error:
         print(error)
@@ -487,6 +652,32 @@ def main():
                 led_positions = compute_led_positions(
                     conn, args.start_led, args.count, args.gap_fill, args.max_cov_trace)
 
+                saver = (sweep_images.NullSaver() if args.no_save_images
+                         else sweep_images.FrameSaver(args.image_root, sweep_id))
+                manifest = {
+                    "sweep_id": sweep_id, "started_at": datetime.datetime.now().isoformat(),
+                    "notes": args.notes, "setup": args.setup,
+                    "levels": levels, "detection_level": levels[0], "level_samples": args.level_samples,
+                    "average_samples": args.average_samples, "retries": args.retries,
+                    "threshold": args.threshold, "leds": [led_positions[0], led_positions[-1], len(led_positions)]
+                    if led_positions else [],
+                    "file_names": "led<NNNN>_bg = all off; led<NNNN>_L<level>_a<attempt>s<sample> = detection "
+                                  "level; led<NNNN>_L<level>_s<sample> = extra level; tree_off/tree_dim = "
+                                  "whole tree at the start",
+                    "cameras": {
+                        f"{p['pylon_id']}_{pos}": {
+                            "video_id": p[f"{pos}_id"], "serial": p[f"{pos}_serial"], "station": p["station"],
+                            "width": p["width"], "height": p["height"], "fps": p["fps"],
+                            "exposure": p["exposure"], "gain": args.gain, "focus": p["focus"],
+                            "calibration_source": p["calibration_source"],
+                        } for p in pylons for pos in ("top", "bottom")
+                    },
+                }
+                saver.write_manifest(manifest)
+                if saver.dir:
+                    print(f"Saving every frame to {saver.dir}/")
+                    capture_tree_frames(pylons, saver, dwell_s)
+
                 print(f"\nStarting sweep {sweep_id} ({len(led_positions)} LEDs, dwell={dwell_s:.3f}s, "
                       f"retries={args.retries} [zero_blobs={args.retry_on_zero_blobs} "
                       f"ambiguous={args.retry_on_ambiguous}])...")
@@ -494,8 +685,13 @@ def main():
                 run_sweep(conn, sweep_id, pylons, led_positions, dwell_s, background_dwell_s,
                           args.retries, args.pixel_sigma, args.threshold, args.retry_delay,
                           args.retry_on_zero_blobs, args.retry_on_ambiguous, threaded=args.threaded,
-                          average_samples=args.average_samples)
+                          average_samples=args.average_samples, saver=saver, levels=levels,
+                          level_samples=args.level_samples)
                 elapsed = time.time() - t0
+                neoser.write_tree_all_led(neoser.ser, 3, 0, 0, 0)
+                saver.close()
+                manifest["elapsed_s"] = round(elapsed, 1)
+                saver.write_manifest(manifest)
                 per_led = elapsed / len(led_positions) if led_positions else 0.0
                 print(f"Sweep {sweep_id} done in {elapsed:.1f}s ({per_led:.3f}s/LED)")
                 print_summary(conn, sweep_id, len(led_positions))

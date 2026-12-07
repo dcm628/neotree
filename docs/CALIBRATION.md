@@ -154,6 +154,53 @@ errors. Results:
 the board laid flat on the floor in one station's view), then the firmware
 header from a run.
 
+### Sweep data kept (2026-12-06)
+
+`capture_sweep.py` now keeps everything needed to re-process a sweep later,
+because the tree gets decorated (and its LEDs move) after a session:
+- **Every frame it reads**, as lossless PNG, in
+  `mapping/sweep_images/sweep_<id>/<pylon>_<camera>/`: the all-off background
+  per LED, every detection-level frame (attempts and averaging samples), and
+  the extra-level frames, plus `tree_off` / `tree_dim` whole-tree frames at
+  the start. `manifest.json` records the serials, settings and levels.
+- **A dim pass** (`--levels 255,32`, the default): after the full-white
+  detection, the same LED is re-lit at 32 and 2 frames per camera are saved.
+  Full white saturates into a big blob (median ~140 px, 90th percentile
+  ~960 px in sweep 18) pulled by glow and branch reflections; the dim spot is
+  for a sharper centroid later. The progress lines report the dim level's
+  median peak and % saturated / % faint - adjust the level if it's mostly
+  one or the other. Only the first level's centroids go to the DB.
+- **No separate R/G/B passes:** the saved frames are colour, so per-channel
+  centroids can be computed from them; the dies are ~1 mm apart, and three
+  more passes would roughly double the session.
+- **Faster waiting:** each camera waits for its fresh frame on its own thread
+  (`--parallel-drain`, default): ~0.22 s per LED state instead of ~0.55 s.
+  Measured: the first frame after a change is partly old, the second
+  (~100-180 ms) is new; the capture is always the third or later.
+- **White balance locked** at 4000 K (it was still automatic and drifted for
+  most of a second after a big lighting change).
+- About **1.3-1.5 s per LED**: ~25 min for all 1000, ~12 min for 500-999.
+  Images: a few GB per sweep in the dark (progress lines show the projection;
+  saving stops with a warning below 3 GB free). Copy them off the Pi after.
+- A pre-flight check over WiFi: lights on, scene = Colors only, no timers or
+  events enabled.
+
+### Before the tree is decorated
+
+Only the LED sweeps need the undecorated tree. The board work doesn't, as
+long as the cameras aren't touched:
+1. **Phase 2 first** (2.3 m, cameras ~0.65/1.25 m, `--focus 30`, the far
+   focus already used), 3 sweeps of all 1000 LEDs, `--setup phase2`.
+2. **Then phase 1** (1.1 m, `board_check.py focus` for F), 3 sweeps of
+   `--start-led 500 --count 500` (phase 1's cameras also see the middle),
+   `--setup phase1`.
+3. **Decorating can start.** Then, with the phase-1 rig untouched: the board
+   capture for phase-1 stereo and intrinsics at F, the board flat on the
+   floor in one station's view (the up direction), and intrinsics at focus
+   30 (any time).
+- Ornaments weigh branches down, so LEDs near the tips may move. A short
+  re-sweep afterwards from a couple of stations would show by how much.
+
 ### Session day — phase 1
 
 1. **Aim the rig for phase 1.** Pylons with cameras at about 1.30 m and
