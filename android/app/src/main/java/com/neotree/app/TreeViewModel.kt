@@ -150,7 +150,6 @@ class TreeViewModel(app: Application) : AndroidViewModel(app) {
                     launch {
                         connection.send(TreeProtocol.describe())
                         connection.send(TreeProtocol.subscribe())
-                        loadPositionsFromTree()
                     }
                 }
             }
@@ -766,9 +765,11 @@ class TreeViewModel(app: Application) : AndroidViewModel(app) {
     // ---- renderer page ----
 
     /**
-     * The tree's LED positions: fetched from the tree on every connect, and
-     * kept on the phone ([positionsFile]) for when it isn't connected. Null
-     * until either has them; a failure if the tree couldn't send them and
+     * The tree's LED positions. Kept on the phone ([positionsFile]) with their
+     * fingerprint ([keptPositionsCrc]), and fetched again only when the tree's
+     * fingerprint - in its HELLO, and pushed when they change - differs: after
+     * a reflash with a new map, say, not on every connect. Null until the kept
+     * copy or the tree has them; a failure if the tree couldn't send them and
      * there's no kept copy.
      */
     private val _ledLayout = MutableStateFlow<Result<LedLayout>?>(null)
@@ -782,33 +783,54 @@ class TreeViewModel(app: Application) : AndroidViewModel(app) {
     val rendererFrames: LedFrameSource = DarkFrameSource(TreeProtocol.STRING_LENGTHS.sum())
 
     private val positionsFile = File(app.filesDir, LedLayout.CSV_NAME)
+    /** The fingerprint of the kept positions; null if there are none (or the tree sent none). */
+    @Volatile private var keptPositionsCrc: Long? =
+        prefs.getLong(KEY_POSITIONS_CRC, -1L).takeIf { it >= 0 && positionsFile.isFile }
+    private val positionsLock = Mutex()
 
     init {
-        // The copy from the last connection, until the tree sends its own.
+        // The kept copy, until (and unless) the tree has different ones.
         viewModelScope.launch(Dispatchers.IO) {
             if (positionsFile.isFile) {
                 runCatching { LedLayout.parseCsv(positionsFile.readText()) }
                     .onSuccess { kept -> _ledLayout.compareAndSet(null, Result.success(kept)) }
+                    .onFailure { keptPositionsCrc = null }
             }
+        }
+        // On connect, and whenever the tree says its positions changed.
+        viewModelScope.launch {
+            combine(connection.state, connection.positionsCrc) { s, crc -> (s is TreeConnection.State.Connected) to crc }
+                .collect { (connected, _) -> if (connected) refreshPositions() }
         }
     }
 
-    private suspend fun loadPositionsFromTree() {
-        val result = connection.fetchPositions() ?: return   // disconnected: try again on the next connect
-        val layout = result.getOrNull()
-        if (layout == null) {
-            // Keep a copy we already have; otherwise say why there's nothing to show.
-            if (_ledLayout.value?.isSuccess != true) _ledLayout.value = result
-            return
-        }
-        _ledLayout.value = Result.success(layout)
-        withContext(Dispatchers.IO) {
-            runCatching {
-                val host = (connection.state.value as? TreeConnection.State.Connected)?.host ?: "the tree"
-                val tmp = File(positionsFile.path + ".tmp")
-                tmp.writeText(layout.toCsv("LED positions from $host, ${java.time.Instant.now()} (the app's copy)."))
-                tmp.renameTo(positionsFile)
+    private suspend fun refreshPositions() = positionsLock.withLock {
+        // Again if the tree's positions moved on while these were fetched.
+        repeat(3) {
+            if (connection.state.value !is TreeConnection.State.Connected) return@withLock
+            val treeCrc = connection.positionsCrc.value
+            val haveCopy = _ledLayout.value?.isSuccess == true
+            if (treeCrc != null && haveCopy && treeCrc == keptPositionsCrc) return@withLock   // up to date
+            val result = connection.fetchPositions() ?: return@withLock   // disconnected: next connect
+            val got = result.getOrNull()
+            if (got == null) {
+                // Keep a copy we already have; otherwise say why there's nothing to show.
+                if (!haveCopy) _ledLayout.value = result.map { it.layout }
+                return@withLock
             }
+            _ledLayout.value = Result.success(got.layout)
+            keptPositionsCrc = got.crc
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    val host = (connection.state.value as? TreeConnection.State.Connected)?.host ?: "the tree"
+                    val tmp = File(positionsFile.path + ".tmp")
+                    tmp.writeText(got.layout.toCsv("LED positions from $host, fingerprint %08x, %s (the app's copy).".format(
+                        got.crc, java.time.Instant.now())))
+                    tmp.renameTo(positionsFile)
+                    prefs.edit().putLong(KEY_POSITIONS_CRC, got.crc).apply()
+                }
+            }
+            if (treeCrc == null) return@withLock   // a tree without fingerprints: once per connect
         }
     }
 
@@ -854,5 +876,7 @@ class TreeViewModel(app: Application) : AndroidViewModel(app) {
         // Radius is a uint16 on the wire; putShort keeps the bit pattern, so
         // 0xFFFF arrives as 65535 = "any radius".
         const val UNLIMITED_RADIUS_MM = 0xFFFF
+        /** The kept positions' fingerprint (prefs), saved with [LedLayout.CSV_NAME]. */
+        const val KEY_POSITIONS_CRC = "positions_crc"
     }
 }

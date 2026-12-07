@@ -119,6 +119,10 @@ size_t engine_host_schedule_json(char *out, size_t cap);
 // boot and only rebuilt when positions are written, so at worst one page
 // catches a rebuild part-way (the app asks again on its next connect).
 size_t engine_host_positions(uint8_t *out, size_t cap, uint16_t first);
+// The positions' fingerprint (CRC-32 of what POSITIONS sends), recomputed by
+// core0 whenever the geometry is built: a client that kept positions with the
+// same fingerprint needn't fetch them again. Safe from either core.
+uint32_t engine_host_positions_crc();
 
 // Legacy color commands -> Canvas edits. Same semantics as the pre-engine
 // RGB_LED_3D handlers they replace: "paint" is the per-LED overlay,

@@ -11,10 +11,12 @@
 //   (byte 0 = serial_msg_type, see neo_tree_protocol.hpp). The server checks
 //   it and pushes it onto the shared command queue.
 // Tree -> client: byte 0 >= 0x80 identifies the reply:
-//   HELLO  [0x81][protocol_version][flags][stream token, u32 LE]   sent once on connect
-//          flags bit 0: lights on (TREE_OUTPUT). The token identifies this
-//          connection on the UDP stream (below). Older clients that only read
-//          the first bytes are unaffected.
+//   HELLO  [0x81][protocol_version][flags][stream token, u32 LE][positions fingerprint, u32 LE]
+//          sent once on connect. flags bit 0: lights on (TREE_OUTPUT). The
+//          token identifies this connection on the UDP stream (below). The
+//          fingerprint is the CRC-32 of the LED positions (POSITIONS): a client
+//          holding positions with the same one needn't fetch them. Older
+//          clients that only read the first bytes are unaffected.
 //   ACK    [0x80][command type][net_status]    one per received command
 //   STATUS [0x82][JSON]                        reply to STATUS_REQUEST (neo_tree_status.hpp),
 //                                              sent just before that command's ACK
@@ -28,12 +30,15 @@
 //                                              a frame or so after that command's ACK
 //   SCHEDULE [0x88][JSON]                      the schedule: reply to SCHEDULE, and sent after
 //                                              every LIBRARY frame (reply or push)
-//   POSITIONS [0x89][u16 total][u16 first][u16 count]
+//   POSITIONS [0x89][u32 fingerprint][u16 total][u16 first][u16 count]
 //            then count x [i16 x][i16 y][i16 z][u8 source]   (all LE)
 //                                              reply to POSITIONS: LEDs first..first+count-1
 //                                              as the engine has them - mm, z up, the trunk on
 //                                              the z axis; source 0 none (no position), 1 mapped,
 //                                              2 synthetic. Pages of up to positions_per_frame.
+//                                              Pages with different fingerprints straddle a change.
+//   POSITIONS_CHANGED [0x8A][u32 fingerprint]  pushed to clients SUBSCRIBEd to positions when
+//                                              the positions change (a write, a reload)
 // ACK means "accepted onto the command queue", not "already applied".
 //
 // Stream channel: UDP port net_stream_port, for high-rate input where only
@@ -66,6 +71,7 @@ enum class net_reply_type : uint8_t
     FX = 0x87,       // [0x87][JSON] - reply to FX_GET (effect_section_json of the draft)
     SCHEDULE = 0x88, // [0x88][JSON] - reply to SCHEDULE and after LIBRARY (Library::describe_schedule)
     POSITIONS = 0x89, // binary - reply to POSITIONS: a page of LED positions (engine_host_positions)
+    POSITIONS_CHANGED = 0x8A, // [0x8A][u32 fingerprint] - pushed when the positions change
 };
 
 enum class net_status : uint8_t

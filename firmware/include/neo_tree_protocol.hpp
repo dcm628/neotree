@@ -80,8 +80,9 @@ enum class serial_msg_type : uint8_t
     SHOW_SET,       // 33: [flags: bit 0 loop, bit 1 shuffle][count][name][(preset index, u16 LE seconds) x count] - saves a user show (replaces by name)
     SHOW_PLAY,      // 34: [show index, 0xFF = stop (the scene stays)]
     SHOW_BOOT,      // 35: [show index, 0xFF = none] - the show to play at power-up
-    // Network only: [flags: bit 0 scene, bit 1 library] - this connection is
-    // sent SCENE / LIBRARY frames whenever they change (and once now).
+    // Network only: [flags: bit 0 scene, bit 1 library, bit 2 positions] - this
+    // connection is sent SCENE / LIBRARY frames whenever they change (and once
+    // now), and POSITIONS_CHANGED when the LED positions change.
     SUBSCRIBE,      // 36
     // Diagnostic: [type] - times the engine's work with core1 running and
     // with it paused (and a few math functions); results in the event log.

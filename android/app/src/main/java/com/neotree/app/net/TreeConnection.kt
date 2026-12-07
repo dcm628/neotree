@@ -25,6 +25,9 @@ import com.neotree.app.render.LedLayout
 import com.neotree.app.render.PositionsAssembler
 import org.json.JSONObject
 
+/** The tree's LED positions and their fingerprint (CRC-32, as the tree's HELLO and pushes carry it). */
+data class TreePositions(val layout: LedLayout, val crc: Long)
+
 /** A STATUS reply: the tree's JSON snapshot (firmware neo_tree_status.hpp). */
 data class TreeStatus(val json: JSONObject, val receivedAtMs: Long)
 
@@ -81,6 +84,14 @@ class TreeConnection(private val scope: CoroutineScope) {
     /** The schedule, sent after every LIBRARY frame (so pushed with it). */
     val schedule: StateFlow<TreeSchedule?> = _schedule.asStateFlow()
 
+    private val _positionsCrc = MutableStateFlow<Long?>(null)
+    /**
+     * The fingerprint of the tree's LED positions: from its HELLO, then from
+     * POSITIONS_CHANGED pushes. Null when not connected, or from firmware that
+     * doesn't send one.
+     */
+    val positionsCrc: StateFlow<Long?> = _positionsCrc.asStateFlow()
+
     private val _fxSchema = MutableStateFlow<Map<EffectSection, FxSectionSchema>>(emptyMap())
     /** The custom-effect schema, by section, as FX_SCHEMA replies arrive. */
     val fxSchema: StateFlow<Map<EffectSection, FxSectionSchema>> = _fxSchema.asStateFlow()
@@ -112,8 +123,8 @@ class TreeConnection(private val scope: CoroutineScope) {
      * Null if the connection dropped; a failure if the tree couldn't give them
      * (older firmware without POSITIONS, or replies lost).
      */
-    suspend fun fetchPositions(): Result<LedLayout>? {
-        val pages = PositionsAssembler()
+    suspend fun fetchPositions(): Result<TreePositions>? {
+        var pages = PositionsAssembler()
         var misses = 0
         while (!pages.complete) {
             positionsPage = null
@@ -124,12 +135,13 @@ class TreeConnection(private val scope: CoroutineScope) {
             val page = positionsPage
             if (status != AckStatus.QUEUED || page == null || !pages.add(page)) {
                 if (++misses > POSITIONS_RETRIES) return Result.failure(IOException("the tree didn't send its LED positions"))
+                if (pages.changed) pages = PositionsAssembler()   // changed part-way: from the top
                 delay(100L * misses)
             }
         }
         if (pages.total == 0) return Result.failure(IOException("the tree has no LEDs"))
-        log("positions: ${pages.total} LEDs")
-        return Result.success(pages.build())
+        log("positions: ${pages.total} LEDs (fingerprint %08x)".format(pages.crc))
+        return Result.success(TreePositions(pages.build(), pages.crc))
     }
 
     private var socket: Socket? = null
@@ -172,6 +184,11 @@ class TreeConnection(private val scope: CoroutineScope) {
                 val lightsOn = if (hello.size >= 3) (hello[2].toInt() and TreeProtocol.HELLO_FLAG_OUTPUT_ON) != 0 else null
                 val token = if (hello.size >= 7) {
                     ByteBuffer.wrap(hello, 3, 4).order(ByteOrder.LITTLE_ENDIAN).int
+                } else {
+                    null
+                }
+                _positionsCrc.value = if (hello.size >= 11) {
+                    ByteBuffer.wrap(hello, 7, 4).order(ByteOrder.LITTLE_ENDIAN).int.toLong() and 0xFFFFFFFFL
                 } else {
                     null
                 }
@@ -239,6 +256,7 @@ class TreeConnection(private val scope: CoroutineScope) {
         runCatching { socket?.close() }
         socket = null
         output = null
+        _positionsCrc.value = null
         _state.value = State.Disconnected
     }
 
@@ -282,6 +300,9 @@ class TreeConnection(private val scope: CoroutineScope) {
                         .onFailure { log("FX_SCHEMA reply wasn't valid JSON (${frame.size}B)", ok = false) }
                 } else if (type == TreeProtocol.REPLY_POSITIONS) {
                     positionsPage = frame
+                } else if (type == TreeProtocol.REPLY_POSITIONS_CHANGED && frame.size >= 5) {
+                    _positionsCrc.value = ByteBuffer.wrap(frame, 1, 4).order(ByteOrder.LITTLE_ENDIAN).int.toLong() and 0xFFFFFFFFL
+                    log("the tree's LED positions changed")
                 } else if (type == TreeProtocol.REPLY_FX) {
                     runCatching { FxSectionData.parse(JSONObject(String(frame, 1, frame.size - 1, Charsets.UTF_8))) }
                         .onSuccess { d -> if (d != null) _fxDraft.update { it + (d.section to d) } }

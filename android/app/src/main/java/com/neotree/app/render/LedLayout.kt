@@ -10,9 +10,9 @@ enum class PositionSource { MAPPED, SYNTHETIC, NONE }
 
 /**
  * The tree's LED positions, in the engine's space: z up, millimeters, the
- * trunk on the z axis. Fetched from the tree on every connect (POSITIONS,
- * [PositionsAssembler]) and kept on the phone as a tree_positions.csv-format
- * file for when it isn't connected; the renderer only reads it. Array index =
+ * trunk on the z axis. Fetched from the tree (POSITIONS, [PositionsAssembler])
+ * when its positions fingerprint differs from the kept copy's, and kept on the
+ * phone as a tree_positions.csv-format file; the renderer only reads it. Array index =
  * LED number.
  */
 class LedLayout(
@@ -120,14 +120,22 @@ class LedLayout(
 /**
  * Builds a [LedLayout] from the tree's POSITIONS reply pages
  * (firmware/include/neo_tree_net_server.hpp): each is
- * [0x89][u16 total][u16 first][u16 count] then count x [i16 x][i16 y][i16 z][u8 source],
- * little-endian, mm. Ask for [next] until [complete].
+ * [0x89][u32 fingerprint][u16 total][u16 first][u16 count] then
+ * count x [i16 x][i16 y][i16 z][u8 source], little-endian, mm. Ask for
+ * [next] until [complete]. Every page must carry the same fingerprint (a
+ * different one means the positions changed part-way: start again).
  */
 class PositionsAssembler {
     var total = -1
         private set
     /** The first LED still missing - what to ask for next. */
     var next = 0
+        private set
+    /** The positions' fingerprint (CRC-32, as in the tree's HELLO), from the first page; -1 before. */
+    var crc = -1L
+        private set
+    /** A page came with a different fingerprint: the positions changed while being fetched. */
+    var changed = false
         private set
     val complete: Boolean get() = total >= 0 && next >= total
 
@@ -136,27 +144,30 @@ class PositionsAssembler {
     private var z = FloatArray(0)
     private var source = emptyArray<PositionSource>()
 
-    /** Adds one page (with its 0x89 type byte); false if it's malformed or not the page for [next]. */
+    /** Adds one page (with its 0x89 type byte); false if it's malformed, not the page for [next], or [changed]. */
     fun add(frame: ByteArray): Boolean {
-        if (frame.size < 7) return false
+        if (frame.size < HEADER) return false
         fun u16(at: Int) = (frame[at].toInt() and 0xFF) or ((frame[at + 1].toInt() and 0xFF) shl 8)
         fun i16(at: Int) = u16(at).toShort().toFloat()
-        val pageTotal = u16(1)
-        val first = u16(3)
-        val n = u16(5)
-        if (pageTotal > LedLayout.MAX_LEDS || first != next || frame.size < 7 + 7 * n) return false
+        val pageCrc = u16(1).toLong() or (u16(3).toLong() shl 16)
+        val pageTotal = u16(5)
+        val first = u16(7)
+        val n = u16(9)
+        if (pageTotal > LedLayout.MAX_LEDS || first != next || frame.size < HEADER + 7 * n) return false
         if (total < 0) {
             total = pageTotal
+            crc = pageCrc
             x = FloatArray(total)
             y = FloatArray(total)
             z = FloatArray(total)
             source = Array(total) { PositionSource.NONE }
-        } else if (pageTotal != total) {
+        } else if (pageTotal != total || pageCrc != crc) {
+            changed = true
             return false
         }
         if (n == 0 && next < total || first + n > total) return false
         for (k in 0 until n) {
-            val at = 7 + 7 * k
+            val at = HEADER + 7 * k
             val i = first + k
             x[i] = i16(at)
             y[i] = i16(at + 2)
@@ -174,5 +185,9 @@ class PositionsAssembler {
     fun build(): LedLayout {
         check(complete) { "positions incomplete: $next of $total" }
         return LedLayout(x, y, z, source)
+    }
+
+    private companion object {
+        const val HEADER = 11   // type byte + fingerprint + total + first + count
     }
 }

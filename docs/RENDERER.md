@@ -1228,13 +1228,26 @@ mode for now.
 
 **LED positions from the tree (2026-12-06):** the app no longer bakes
 `sim/data/tree_positions.csv` into the APK.
-- **Protocol:** POSITIONS 54 `[u16 first LED]` → `[0x89][u16 total][u16
-  first][u16 count]` then `count × [i16 x][i16 y][i16 z][u8 source]` (mm,
-  LE; source 0 none / 1 mapped / 2 synthetic). Answered on core1 from the
+- **Protocol:** POSITIONS 54 `[u16 first LED]` → `[0x89][u32 fingerprint][u16
+  total][u16 first][u16 count]` then `count × [i16 x][i16 y][i16 z][u8 source]`
+  (mm, LE; source 0 none / 1 mapped / 2 synthetic). Answered on core1 from the
   engine's own geometry (`engine_host_positions`), up to 500 LEDs a page.
   All 1000 come in two pages, ~36 ms over WiFi, within 0.5 mm of the header.
-- **App:** every connect fetches them (`TreeConnection.fetchPositions`,
-  `PositionsAssembler`) and keeps a copy in the app's files as a
-  tree_positions.csv-format file, shown while not connected. Firmware without
-  POSITIONS (UNKNOWN_TYPE) keeps the copy; with none, the Renderer and Play
-  pages say why. `neotree_net.positions()` does the same from Python.
+- **Fingerprint:** CRC-32 (IEEE, = zlib.crc32) of `[u16 total]` plus every
+  LED's 7 bytes exactly as sent, recomputed whenever the geometry is rebuilt
+  (boot, CONFIG_RELOAD, RESET_POS_CONFIG_TO_DEFAULT). HELLO carries it (now
+  11 bytes), and a client that SUBSCRIBEs with bit 2 gets
+  POSITIONS_CHANGED `[0x8A][u32 fingerprint]` when it changes. A rebuild
+  from the same data gives the same fingerprint and no push (checked
+  2026-12-06 with CONFIG_RELOAD: `a5e1719f` before and after).
+- **App:** keeps a copy in the app's files as a tree_positions.csv-format
+  file plus its fingerprint (prefs `positions_crc`), shown while not
+  connected. It fetches (`TreeConnection.fetchPositions`,
+  `PositionsAssembler`) only when the tree's fingerprint differs from the
+  kept one: on connecting after a reflash with a new map, or on a
+  POSITIONS_CHANGED push while connected. Pages with different fingerprints
+  mean the positions changed mid-fetch: it starts again. Firmware without
+  fingerprints (10-byte HELLO) is fetched from once per connect; firmware
+  without POSITIONS (UNKNOWN_TYPE) keeps the copy; with none, the Renderer
+  and Play pages say why. `neotree_net.positions()` does the same from
+  Python and checks the pages agree.

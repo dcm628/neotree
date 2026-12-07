@@ -130,7 +130,8 @@ class ModesTest {
 
         assertArrayEquals(byteArrayOf(34, 0xFF.toByte()), TreeProtocol.playShow(-1))
         assertArrayEquals(byteArrayOf(35, 2), TreeProtocol.bootShow(2))
-        assertArrayEquals(byteArrayOf(36, 3), TreeProtocol.subscribe())
+        assertArrayEquals(byteArrayOf(36, 7), TreeProtocol.subscribe())
+        assertArrayEquals(byteArrayOf(36, 3), TreeProtocol.subscribe(positions = false))
         assertArrayEquals(byteArrayOf(32, 1, 6), TreeProtocol.deletePreset(6))
 
         val life = TreeProtocol.slotLife(1, 600, 0, TreeProtocol.EndPolicy.CHAIN, nextMode = 8)

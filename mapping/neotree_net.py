@@ -31,6 +31,7 @@ REPLY_FX_SCHEMA = 0x86   # [0x86][JSON]: a section of the custom-effect schema
 REPLY_FX = 0x87          # [0x87][JSON]: a section of the draft effect (FX_GET)
 REPLY_SCHEDULE = 0x88    # [0x88][JSON]: the schedule (SCHEDULE, and after every LIBRARY frame)
 REPLY_POSITIONS = 0x89   # binary: a page of LED positions (reply to POSITIONS, see positions())
+REPLY_POSITIONS_CHANGED = 0x8A  # [0x8A][u32 fingerprint]: pushed after subscribe(positions=True)
 
 STATUS_REQUEST_MSG_TYPE = 18
 REBOOT_MSG_TYPE = 19
@@ -125,6 +126,8 @@ class NeotreeNet:
         # This connection's token on the UDP stream (older firmware: none).
         self.host = host
         self.stream_token = struct.unpack("<I", hello[3:7])[0] if len(hello) >= 7 else None
+        # The LED positions' fingerprint (CRC-32 of what positions() returns; older firmware: none).
+        self.positions_crc = struct.unpack("<I", hello[7:11])[0] if len(hello) >= 11 else None
         self._stream_sock = None
         self._stream_seq = 0
         self.fx_schema_seen = {}   # section -> the last FX_SCHEMA / FX reply not yet taken
@@ -171,6 +174,10 @@ class NeotreeNet:
             if frame and frame[0] == REPLY_POSITIONS:
                 self.last_positions = frame[1:]
                 continue
+            if frame and frame[0] == REPLY_POSITIONS_CHANGED:
+                self.positions_crc = struct.unpack_from("<I", frame, 1)[0]
+                self.pushed.append((time.time(), "positions", self.positions_crc))
+                continue
             if len(frame) != 3 or frame[0] != REPLY_ACK:
                 raise NeotreeNetError(f"expected ACK, got {frame!r}")
             return frame[1], STATUS_NAMES.get(frame[2], f"status {frame[2]}")
@@ -196,20 +203,24 @@ class NeotreeNet:
         """The LED positions the tree's engine uses: a list, one per LED, of
         (x, y, z) in mm (z up, trunk on the z axis) or None for an LED with no
         position. Fetched in pages (POSITIONS, firmware neo_tree_net_server.hpp)."""
-        out, first, total = [], 0, None
+        out, first, total, crcs = [], 0, None, set()
         while total is None or first < total:
             self.last_positions = None
             self.write(struct.pack("<BH", POSITIONS_MSG_TYPE, first))
             page = self.last_positions
             if page is None:
                 raise NeotreeNetError("no POSITIONS reply (tree out of memory? try again)")
-            total, start, n = struct.unpack_from("<HHH", page, 0)
+            crc, total, start, n = struct.unpack_from("<IHHH", page, 0)
+            crcs.add(crc)
             if start != first or n == 0 and first < total:
                 raise NeotreeNetError(f"POSITIONS page for LED {first} came back as {start}+{n}")
             for k in range(n):
-                x, y, z, source = struct.unpack_from("<hhhB", page, 6 + 7 * k)
+                x, y, z, source = struct.unpack_from("<hhhB", page, 10 + 7 * k)
                 out.append((x, y, z) if source else None)
             first += n
+        if len(crcs) > 1:
+            raise NeotreeNetError("the positions changed while being fetched - try again")
+        self.positions_crc = crcs.pop() if crcs else self.positions_crc
         return out
 
     def _keep_fx(self, frame):
@@ -222,11 +233,13 @@ class NeotreeNet:
             self.last_library = data
         self.pushed.append((time.time(), "scene" if frame[0] == REPLY_SCENE else "library", data))
 
-    def subscribe(self, scene=True, library=True):
+    def subscribe(self, scene=True, library=True, positions=False):
         """Have the tree push the scene / library on every change (and once
-        now). Pushed frames are collected in self.pushed as they're read -
+        now), and with positions a POSITIONS_CHANGED note (the new
+        fingerprint, kept in self.positions_crc) when the LED positions
+        change. Pushed frames are collected in self.pushed as they're read -
         see wait_pushed()."""
-        self.write(bytes([SUBSCRIBE_MSG_TYPE, (1 if scene else 0) | (2 if library else 0)]))
+        self.write(bytes([SUBSCRIBE_MSG_TYPE, (1 if scene else 0) | (2 if library else 0) | (4 if positions else 0)]))
 
     def wait_pushed(self, seconds):
         """Reads pushed frames for this long; returns those that arrived."""
@@ -247,6 +260,9 @@ class NeotreeNet:
                     self._keep_pushed(frame)
                 elif frame and frame[0] in (REPLY_FX_SCHEMA, REPLY_FX):
                     self._keep_fx(frame)
+                elif frame and frame[0] == REPLY_POSITIONS_CHANGED:
+                    self.positions_crc = struct.unpack_from("<I", frame, 1)[0]
+                    self.pushed.append((time.time(), "positions", self.positions_crc))
         finally:
             self.sock.settimeout(old)
         return self.pushed[start:]

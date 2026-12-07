@@ -37,6 +37,8 @@ object TreeProtocol {
     const val REPLY_SCHEDULE = 0x88
     /** Binary: a page of the LED positions the tree's engine uses (reply to POSITIONS, PositionsAssembler). */
     const val REPLY_POSITIONS = 0x89
+    /** [0x8A][u32 fingerprint]: pushed after SUBSCRIBE (positions) when the tree's LED positions change. */
+    const val REPLY_POSITIONS_CHANGED = 0x8A
 
     private const val NOOP = 0
     private const val COLOR_GROUP_RGB_UPDATE = 2
@@ -137,8 +139,8 @@ object TreeProtocol {
     fun library(): ByteArray = byteArrayOf(LIBRARY.toByte())
 
     /** Has the tree push the scene and the library on every change (and once now). */
-    fun subscribe(scene: Boolean = true, library: Boolean = true): ByteArray =
-        byteArrayOf(SUBSCRIBE.toByte(), ((if (scene) 1 else 0) or (if (library) 2 else 0)).toByte())
+    fun subscribe(scene: Boolean = true, library: Boolean = true, positions: Boolean = true): ByteArray =
+        byteArrayOf(SUBSCRIBE.toByte(), ((if (scene) 1 else 0) or (if (library) 2 else 0) or (if (positions) 4 else 0)).toByte())
 
     /** Saves the live scene as a preset (replacing the user preset of that name). */
     fun savePreset(name: String): ByteArray = byteArrayOf(SCENE_SAVE.toByte(), 1) + nameBytes(name)

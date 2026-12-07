@@ -41,6 +41,7 @@ static const size_t pending_max = 128;
 // the scene every frame; phones need a few updates a second at most).
 static const uint8_t subscribe_scene = 0x01;
 static const uint8_t subscribe_library = 0x02;
+static const uint8_t subscribe_positions = 0x04;   // only on change: HELLO carries the fingerprint
 static const uint64_t push_interval_us = 200'000;
 
 struct client_slot
@@ -66,6 +67,7 @@ struct client_slot
     uint8_t push_now;
     uint32_t scene_rev_sent;
     uint32_t library_rev_sent;
+    uint32_t positions_crc_sent;   // the fingerprint this client last heard (HELLO or a push)
     // The UDP stream: this connection's token (from its HELLO) and the
     // newest sequence number seen.
     uint32_t stream_token;
@@ -156,7 +158,7 @@ static void flush(struct tcp_pcb *pcb)
 
 static void send_frame(client_slot *c, const uint8_t *payload, uint16_t len)
 {
-    uint8_t frame[2 + 8];
+    uint8_t frame[2 + 16];
     frame[0] = len & 0xFF;
     frame[1] = len >> 8;
     memcpy(frame + 2, payload, len);
@@ -358,8 +360,8 @@ static net_status handle_command(client_slot *c)
     if (type == static_cast<uint8_t>(serial_msg_type::SUBSCRIBE))
     {
         // Pushed from core1's loop (net_server_poll), starting with both now.
-        c->subscribed = c->msg[1] & (subscribe_scene | subscribe_library);
-        c->push_now = c->subscribed;
+        c->subscribed = c->msg[1] & (subscribe_scene | subscribe_library | subscribe_positions);
+        c->push_now = c->subscribed & ~subscribe_positions;
         push_requested = true;
         return net_status::QUEUED;
     }
@@ -542,10 +544,14 @@ static err_t on_accept(void *arg, struct tcp_pcb *newpcb, err_t err)
 
     c->stream_token = get_rand_32() | 1u;   // never 0: 0 marks a free slot
     const uint32_t token = c->stream_token;
-    uint8_t hello[7] = {static_cast<uint8_t>(net_reply_type::HELLO), net_protocol_version,
-                        static_cast<uint8_t>(tree_output_enabled ? hello_flag_output_on : 0),
-                        static_cast<uint8_t>(token), static_cast<uint8_t>(token >> 8),
-                        static_cast<uint8_t>(token >> 16), static_cast<uint8_t>(token >> 24)};
+    const uint32_t crc = engine_host_positions_crc();
+    c->positions_crc_sent = crc;
+    uint8_t hello[11] = {static_cast<uint8_t>(net_reply_type::HELLO), net_protocol_version,
+                         static_cast<uint8_t>(tree_output_enabled ? hello_flag_output_on : 0),
+                         static_cast<uint8_t>(token), static_cast<uint8_t>(token >> 8),
+                         static_cast<uint8_t>(token >> 16), static_cast<uint8_t>(token >> 24),
+                         static_cast<uint8_t>(crc), static_cast<uint8_t>(crc >> 8),
+                         static_cast<uint8_t>(crc >> 16), static_cast<uint8_t>(crc >> 24)};
     send_frame(c, hello, sizeof(hello));
     flush(newpcb);
     log_event(net_event_type::CONNECTED, slot_index(c), &newpcb->remote_ip, newpcb->remote_port);
@@ -664,11 +670,14 @@ static void push_changes()
     static uint64_t last_push_us = 0;
     static uint32_t last_scene_rev = 0;
     static uint32_t last_library_rev = 0;
+    static uint32_t last_positions_crc = 0;
     uint8_t *frame = loop_frame;
     const uint64_t now = time_us_64();
     const uint32_t scene_rev = engine_host_scene_revision();
     const uint32_t library_rev = engine_host_library_revision();
-    const bool changed = scene_rev != last_scene_rev || library_rev != last_library_rev || push_requested;
+    const uint32_t positions_crc = engine_host_positions_crc();
+    const bool changed = scene_rev != last_scene_rev || library_rev != last_library_rev ||
+                         positions_crc != last_positions_crc || push_requested;
     if (!changed || now - last_push_us < push_interval_us)
     {
         return;
@@ -710,6 +719,21 @@ static void push_changes()
                 retry = true;
             }
         }
+        if ((c.subscribed & subscribe_positions) && c.positions_crc_sent != positions_crc &&
+            c.pending_len == 0)
+        {
+            const uint8_t note[5] = {static_cast<uint8_t>(net_reply_type::POSITIONS_CHANGED),
+                                     static_cast<uint8_t>(positions_crc), static_cast<uint8_t>(positions_crc >> 8),
+                                     static_cast<uint8_t>(positions_crc >> 16),
+                                     static_cast<uint8_t>(positions_crc >> 24)};
+            send_frame(&c, note, sizeof(note));
+            c.positions_crc_sent = positions_crc;
+            wrote = true;
+        }
+        else if ((c.subscribed & subscribe_positions) && c.positions_crc_sent != positions_crc)
+        {
+            retry = true;
+        }
         if (wrote)
         {
             flush(c.pcb);
@@ -721,6 +745,7 @@ static void push_changes()
     {
         last_scene_rev = scene_rev;
         last_library_rev = library_rev;
+        last_positions_crc = positions_crc;
     }
 }
 

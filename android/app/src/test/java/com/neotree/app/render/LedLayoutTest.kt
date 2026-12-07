@@ -98,10 +98,10 @@ class LedLayoutTest {
         }
     }
 
-    /** [0x89][total][first][n] then n x (x, y, z, source), little-endian. */
-    private fun page(total: Int, first: Int, leds: List<IntArray>): ByteArray {
-        val b = java.nio.ByteBuffer.allocate(7 + 7 * leds.size).order(java.nio.ByteOrder.LITTLE_ENDIAN)
-        b.put(0x89.toByte()).putShort(total.toShort()).putShort(first.toShort()).putShort(leds.size.toShort())
+    /** [0x89][crc][total][first][n] then n x (x, y, z, source), little-endian. */
+    private fun page(total: Int, first: Int, leds: List<IntArray>, crc: Int = 0xCAFEF00D.toInt()): ByteArray {
+        val b = java.nio.ByteBuffer.allocate(11 + 7 * leds.size).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        b.put(0x89.toByte()).putInt(crc).putShort(total.toShort()).putShort(first.toShort()).putShort(leds.size.toShort())
         for (l in leds) b.putShort(l[0].toShort()).putShort(l[1].toShort()).putShort(l[2].toShort()).put(l[3].toByte())
         return b.array()
     }
@@ -124,6 +124,17 @@ class LedLayoutTest {
         assertEquals(PositionSource.SYNTHETIC, layout.source[2])
         assertEquals(-7f, layout.yMm[2], 0f)
         assertEquals(listOf(0, 2), layout.positioned.toList())
+        assertEquals(0xCAFEF00DL, p.crc)   // unsigned
+        assertTrue(!p.changed)
+    }
+
+    @Test
+    fun noticesPositionsChangingMidFetch() {
+        val p = PositionsAssembler()
+        assertTrue(p.add(page(2, 0, listOf(intArrayOf(1, 2, 3, 1)), crc = 1)))
+        assertTrue(!p.add(page(2, 1, listOf(intArrayOf(4, 5, 6, 1)), crc = 2)))
+        assertTrue(p.changed)
+        assertTrue(!p.complete)
     }
 
     @Test

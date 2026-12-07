@@ -125,6 +125,54 @@ void enable_cycle_counter()
     m33_hw->dwt_ctrl |= M33_DWT_CTRL_CYCCNTENA_BITS;
 }
 
+// One LED as the POSITIONS reply carries it: i16 x, y, z (mm, LE), u8 source.
+void encode_position(uint16_t i, uint8_t *p)
+{
+    auto put16 = [](uint8_t *q, uint16_t v) {
+        q[0] = v & 0xFF;
+        q[1] = v >> 8;
+    };
+    auto mm = [](float v) {
+        return static_cast<uint16_t>(static_cast<int16_t>(std::clamp(std::lround(v), -32767L, 32767L)));
+    };
+    const bool has = geometry.has_position(i);
+    put16(p, has ? mm(geometry.x(i)) : 0);
+    put16(p + 2, has ? mm(geometry.y(i)) : 0);
+    put16(p + 4, has ? mm(geometry.z(i)) : 0);
+    p[6] = static_cast<uint8_t>(geometry.source(i));
+}
+
+// The positions' fingerprint: CRC-32 (IEEE) of the LED count and every LED as
+// encoded above - it changes exactly when what POSITIONS would send changes.
+// Written by core0 after each geometry build, read by core1 (one aligned word).
+volatile uint32_t positions_crc = 0;
+
+uint32_t crc32_update(uint32_t crc, const uint8_t *data, size_t len)
+{
+    for (size_t k = 0; k < len; k++)
+    {
+        crc ^= data[k];
+        for (int b = 0; b < 8; b++)
+        {
+            crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
+        }
+    }
+    return crc;
+}
+
+uint32_t compute_positions_crc()
+{
+    const uint16_t total = geometry.count();
+    uint8_t buf[7] = {static_cast<uint8_t>(total & 0xFF), static_cast<uint8_t>(total >> 8)};
+    uint32_t crc = crc32_update(0xFFFFFFFFu, buf, 2);
+    for (uint16_t i = 0; i < total; i++)
+    {
+        encode_position(i, buf);
+        crc = crc32_update(crc, buf, sizeof(buf));
+    }
+    return ~crc;
+}
+
 void build_geometry()
 {
     uint64_t t0 = time_us_64();
@@ -145,6 +193,7 @@ void build_geometry()
                                                             c.coordinates.omega % 360));
     }
     geometry.finalize();
+    positions_crc = compute_positions_crc();
     stats.geometry_build_us = (uint32_t)(time_us_64() - t0);
     stats.leds = geometry.count();
     stats.positioned = geometry.positioned_count();
@@ -917,11 +966,12 @@ size_t engine_host_schedule_json(char *out, size_t cap)
 
 size_t engine_host_positions(uint8_t *out, size_t cap, uint16_t first)
 {
-    const size_t header = 6, per_led = 7;
+    const size_t header = 10, per_led = 7;
     if (cap < header)
     {
         return 0;
     }
+    const uint32_t crc = positions_crc;
     const uint16_t total = geometry.count();
     if (first > total)
     {
@@ -930,27 +980,26 @@ size_t engine_host_positions(uint8_t *out, size_t cap, uint16_t first)
     size_t n = total - first;
     n = std::min<size_t>(n, positions_per_frame);
     n = std::min<size_t>(n, (cap - header) / per_led);
-    auto put16 = [](uint8_t *p, uint16_t v) {
-        p[0] = v & 0xFF;
-        p[1] = v >> 8;
-    };
-    auto mm = [](float v) {
-        return static_cast<uint16_t>(static_cast<int16_t>(std::clamp(std::lround(v), -32767L, 32767L)));
-    };
-    put16(out, total);
-    put16(out + 2, first);
-    put16(out + 4, static_cast<uint16_t>(n));
-    uint8_t *p = out + header;
-    for (size_t k = 0; k < n; k++, p += per_led)
+    out[0] = crc & 0xFF;
+    out[1] = (crc >> 8) & 0xFF;
+    out[2] = (crc >> 16) & 0xFF;
+    out[3] = crc >> 24;
+    out[4] = total & 0xFF;
+    out[5] = total >> 8;
+    out[6] = first & 0xFF;
+    out[7] = first >> 8;
+    out[8] = n & 0xFF;
+    out[9] = n >> 8;
+    for (size_t k = 0; k < n; k++)
     {
-        const uint16_t i = static_cast<uint16_t>(first + k);
-        const bool has = geometry.has_position(i);
-        put16(p, has ? mm(geometry.x(i)) : 0);
-        put16(p + 2, has ? mm(geometry.y(i)) : 0);
-        put16(p + 4, has ? mm(geometry.z(i)) : 0);
-        p[6] = static_cast<uint8_t>(geometry.source(i));
+        encode_position(static_cast<uint16_t>(first + k), out + header + k * per_led);
     }
     return header + n * per_led;
+}
+
+uint32_t engine_host_positions_crc()
+{
+    return positions_crc;
 }
 
 void engine_host_frame(uint64_t now_us, uint32_t *words, size_t count)
