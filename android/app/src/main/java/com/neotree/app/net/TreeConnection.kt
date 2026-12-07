@@ -21,6 +21,8 @@ import java.net.InetSocketAddress
 import java.net.Socket
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import com.neotree.app.render.LedLayout
+import com.neotree.app.render.PositionsAssembler
 import org.json.JSONObject
 
 /** A STATUS reply: the tree's JSON snapshot (firmware neo_tree_status.hpp). */
@@ -99,6 +101,35 @@ class TreeConnection(private val scope: CoroutineScope) {
     private fun log(text: String, ok: Boolean = true) {
         // update{} is atomic - sends, the reader and connects all log from different threads.
         _log.update { (listOf(LogEntry(System.currentTimeMillis(), text, ok)) + it).take(LOG_MAX) }
+    }
+
+    // The latest POSITIONS page: the reader sets it just before the command's
+    // ACK arrives, so it's there once send() returns.
+    @Volatile private var positionsPage: ByteArray? = null
+
+    /**
+     * The LED positions the tree's engine is using, fetched page by page.
+     * Null if the connection dropped; a failure if the tree couldn't give them
+     * (older firmware without POSITIONS, or replies lost).
+     */
+    suspend fun fetchPositions(): Result<LedLayout>? {
+        val pages = PositionsAssembler()
+        var misses = 0
+        while (!pages.complete) {
+            positionsPage = null
+            val status = send(TreeProtocol.positions(pages.next)) ?: return null
+            if (status == AckStatus.UNKNOWN_TYPE) {
+                return Result.failure(UnsupportedOperationException("this tree's firmware doesn't send its LED positions"))
+            }
+            val page = positionsPage
+            if (status != AckStatus.QUEUED || page == null || !pages.add(page)) {
+                if (++misses > POSITIONS_RETRIES) return Result.failure(IOException("the tree didn't send its LED positions"))
+                delay(100L * misses)
+            }
+        }
+        if (pages.total == 0) return Result.failure(IOException("the tree has no LEDs"))
+        log("positions: ${pages.total} LEDs")
+        return Result.success(pages.build())
     }
 
     private var socket: Socket? = null
@@ -249,6 +280,8 @@ class TreeConnection(private val scope: CoroutineScope) {
                     runCatching { FxSectionSchema.parse(JSONObject(String(frame, 1, frame.size - 1, Charsets.UTF_8))) }
                         .onSuccess { s -> if (s != null) _fxSchema.update { it + (s.section to s) } }
                         .onFailure { log("FX_SCHEMA reply wasn't valid JSON (${frame.size}B)", ok = false) }
+                } else if (type == TreeProtocol.REPLY_POSITIONS) {
+                    positionsPage = frame
                 } else if (type == TreeProtocol.REPLY_FX) {
                     runCatching { FxSectionData.parse(JSONObject(String(frame, 1, frame.size - 1, Charsets.UTF_8))) }
                         .onSuccess { d -> if (d != null) _fxDraft.update { it + (d.section to d) } }
@@ -286,6 +319,7 @@ class TreeConnection(private val scope: CoroutineScope) {
         const val HELLO_TIMEOUT_MS = 3000
         const val ACK_TIMEOUT_MS = 2000L
         const val QUEUE_FULL_RETRIES = 20
+        const val POSITIONS_RETRIES = 3
         const val LOG_MAX = 150
     }
 }

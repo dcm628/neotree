@@ -243,6 +243,8 @@ bool protocol_msg_len_ok(const uint8_t *msg, size_t len)
         return len == 2;
     case serial_msg_type::SCHEDULE:
         return len == 1;
+    case serial_msg_type::POSITIONS:
+        return len == 3;
     case serial_msg_type::TIME_ZONE:
         return len >= 2 && msg[1] <= protocol_time_zone_max && len == 2u + msg[1];
     case serial_msg_type::SLOT_SET:
@@ -522,6 +524,7 @@ void process_msg()
         break;
     }
     case serial_msg_type::SUBSCRIBE:
+    case serial_msg_type::POSITIONS:
         // Network only - the server handles it; nothing to push over serial.
         new_msg = serial_msg_type::NOOP;
         msg_process_counter++;

@@ -124,7 +124,8 @@ fun PlayScreen(vm: TreeViewModel, contentPadding: PaddingValues) {
         }
         val loaded = layout?.getOrNull()
         if (loaded == null) {
-            Text("Loading LED positions…", modifier = Modifier.padding(12.dp))
+            Text(layout?.exceptionOrNull()?.let { "Couldn't load LED positions: ${it.message}" }
+                ?: "Loading the tree's LED positions…", modifier = Modifier.padding(12.dp))
         } else {
             PlayArea(vm, loaded, enabled = connected && playSlot != null)
         }

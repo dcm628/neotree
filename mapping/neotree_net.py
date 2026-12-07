@@ -30,6 +30,7 @@ REPLY_LIBRARY = 0x85
 REPLY_FX_SCHEMA = 0x86   # [0x86][JSON]: a section of the custom-effect schema
 REPLY_FX = 0x87          # [0x87][JSON]: a section of the draft effect (FX_GET)
 REPLY_SCHEDULE = 0x88    # [0x88][JSON]: the schedule (SCHEDULE, and after every LIBRARY frame)
+REPLY_POSITIONS = 0x89   # binary: a page of LED positions (reply to POSITIONS, see positions())
 
 STATUS_REQUEST_MSG_TYPE = 18
 REBOOT_MSG_TYPE = 19
@@ -86,6 +87,8 @@ SCHEDULE_EVENT_MSG_TYPE = 50
 SCHEDULE_DELETE_MSG_TYPE = 51
 SCHEDULE_RUN_MSG_TYPE = 52
 SCHEDULE_MSG_TYPE = 53
+# [54][u16 LE first LED] -> REPLY_POSITIONS, network only (see positions()).
+POSITIONS_MSG_TYPE = 54
 REPEATS = ["once", "yearly", "weekly"]
 EVENT_ACTIONS = ["preset", "show", "mode"]
 NAME_LEN = 20
@@ -165,6 +168,9 @@ class NeotreeNet:
             if frame and frame[0] == REPLY_SCHEDULE:
                 self.last_schedule = json.loads(frame[1:].decode("utf-8", errors="replace"))
                 continue
+            if frame and frame[0] == REPLY_POSITIONS:
+                self.last_positions = frame[1:]
+                continue
             if len(frame) != 3 or frame[0] != REPLY_ACK:
                 raise NeotreeNetError(f"expected ACK, got {frame!r}")
             return frame[1], STATUS_NAMES.get(frame[2], f"status {frame[2]}")
@@ -185,6 +191,26 @@ class NeotreeNet:
         if self.last_describe is None:
             raise NeotreeNetError("no DESCRIBE reply (tree out of memory? try again)")
         return self.last_describe
+
+    def positions(self):
+        """The LED positions the tree's engine uses: a list, one per LED, of
+        (x, y, z) in mm (z up, trunk on the z axis) or None for an LED with no
+        position. Fetched in pages (POSITIONS, firmware neo_tree_net_server.hpp)."""
+        out, first, total = [], 0, None
+        while total is None or first < total:
+            self.last_positions = None
+            self.write(struct.pack("<BH", POSITIONS_MSG_TYPE, first))
+            page = self.last_positions
+            if page is None:
+                raise NeotreeNetError("no POSITIONS reply (tree out of memory? try again)")
+            total, start, n = struct.unpack_from("<HHH", page, 0)
+            if start != first or n == 0 and first < total:
+                raise NeotreeNetError(f"POSITIONS page for LED {first} came back as {start}+{n}")
+            for k in range(n):
+                x, y, z, source = struct.unpack_from("<hhhB", page, 6 + 7 * k)
+                out.append((x, y, z) if source else None)
+            first += n
+        return out
 
     def _keep_fx(self, frame):
         data = json.loads(frame[1:].decode("utf-8", errors="replace"))

@@ -43,7 +43,9 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.io.File
 
 /** What the Paint picker applies to. */
 enum class PaintTarget { NONE, FILL, REGION }
@@ -148,6 +150,7 @@ class TreeViewModel(app: Application) : AndroidViewModel(app) {
                     launch {
                         connection.send(TreeProtocol.describe())
                         connection.send(TreeProtocol.subscribe())
+                        loadPositionsFromTree()
                     }
                 }
             }
@@ -762,7 +765,12 @@ class TreeViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---- renderer page ----
 
-    /** LED positions from the bundled tree_positions.csv - null while loading, a failure if it couldn't be read. */
+    /**
+     * The tree's LED positions: fetched from the tree on every connect, and
+     * kept on the phone ([positionsFile]) for when it isn't connected. Null
+     * until either has them; a failure if the tree couldn't send them and
+     * there's no kept copy.
+     */
     private val _ledLayout = MutableStateFlow<Result<LedLayout>?>(null)
     val ledLayout: StateFlow<Result<LedLayout>?> = _ledLayout.asStateFlow()
 
@@ -773,10 +781,33 @@ class TreeViewModel(app: Application) : AndroidViewModel(app) {
      */
     val rendererFrames: LedFrameSource = DarkFrameSource(TreeProtocol.STRING_LENGTHS.sum())
 
+    private val positionsFile = File(app.filesDir, LedLayout.CSV_NAME)
+
     init {
+        // The copy from the last connection, until the tree sends its own.
         viewModelScope.launch(Dispatchers.IO) {
-            _ledLayout.value = runCatching {
-                LedLayout.parseCsv(app.assets.open(LedLayout.ASSET_NAME).bufferedReader().use { it.readText() })
+            if (positionsFile.isFile) {
+                runCatching { LedLayout.parseCsv(positionsFile.readText()) }
+                    .onSuccess { kept -> _ledLayout.compareAndSet(null, Result.success(kept)) }
+            }
+        }
+    }
+
+    private suspend fun loadPositionsFromTree() {
+        val result = connection.fetchPositions() ?: return   // disconnected: try again on the next connect
+        val layout = result.getOrNull()
+        if (layout == null) {
+            // Keep a copy we already have; otherwise say why there's nothing to show.
+            if (_ledLayout.value?.isSuccess != true) _ledLayout.value = result
+            return
+        }
+        _ledLayout.value = Result.success(layout)
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val host = (connection.state.value as? TreeConnection.State.Connected)?.host ?: "the tree"
+                val tmp = File(positionsFile.path + ".tmp")
+                tmp.writeText(layout.toCsv("LED positions from $host, ${java.time.Instant.now()} (the app's copy)."))
+                tmp.renameTo(positionsFile)
             }
         }
     }

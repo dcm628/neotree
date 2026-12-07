@@ -262,7 +262,7 @@ static err_t drop_overflowed_client(client_slot *c)
 // (3 + net_reply_json_max bytes) and sends it in one all-or-nothing tcp_write,
 // so a partial frame can never corrupt the stream. Not while ACKs are
 // backlogged, so it can't starve them. Returns false if it couldn't go now.
-static bool send_json(client_slot *c, net_reply_type type, uint8_t *frame, uint8_t arg = 0)
+static bool send_json(client_slot *c, net_reply_type type, uint8_t *frame, uint16_t arg = 0)
 {
     char *json = reinterpret_cast<char *>(frame + 3);
     size_t json_len = 0;
@@ -285,6 +285,8 @@ static bool send_json(client_slot *c, net_reply_type type, uint8_t *frame, uint8
         break;
     // The reply core0 built for this client (FX_GET).
     case net_reply_type::FX: json_len = engine_host_take_fx_reply(json, net_reply_json_max); break;
+    // Binary, not JSON: a page of LED positions from LED arg on.
+    case net_reply_type::POSITIONS: json_len = engine_host_positions(frame + 3, net_reply_json_max, arg); break;
     default: return false;
     }
     size_t payload_len = 1 + json_len;
@@ -294,10 +296,10 @@ static bool send_json(client_slot *c, net_reply_type type, uint8_t *frame, uint8
     return c->pending_len == 0 && tcp_write(c->pcb, frame, 2 + payload_len, TCP_WRITE_FLAG_COPY) == ERR_OK;
 }
 
-// Answers STATUS_REQUEST, DESCRIBE and LIBRARY right here on core1 - they
+// Answers STATUS_REQUEST, DESCRIBE, LIBRARY, POSITIONS ... right here on core1 - they
 // don't touch core0's state machine, so they aren't queued. If the reply
 // can't go now it's dropped (the client asks again).
-static void send_reply(client_slot *c, net_reply_type type, uint8_t arg = 0)
+static void send_reply(client_slot *c, net_reply_type type, uint16_t arg = 0)
 {
     static uint8_t frame[3 + net_reply_json_max];   // static: IRQ context, one core
     if (!send_json(c, type, frame, arg))
@@ -346,6 +348,11 @@ static net_status handle_command(client_slot *c)
     if (type == static_cast<uint8_t>(serial_msg_type::FX_SCHEMA))
     {
         send_reply(c, net_reply_type::FX_SCHEMA, c->msg[1]);
+        return net_status::QUEUED;
+    }
+    if (type == static_cast<uint8_t>(serial_msg_type::POSITIONS))
+    {
+        send_reply(c, net_reply_type::POSITIONS, static_cast<uint16_t>(c->msg[1] | (c->msg[2] << 8)));
         return net_status::QUEUED;
     }
     if (type == static_cast<uint8_t>(serial_msg_type::SUBSCRIBE))

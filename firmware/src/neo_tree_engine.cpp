@@ -1,5 +1,6 @@
 #include "neo_tree_engine.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -912,6 +913,44 @@ void engine_host_set_output(bool enabled)
 size_t engine_host_schedule_json(char *out, size_t cap)
 {
     return copy_snapshot(schedule_json, schedule_json_max, out, cap);
+}
+
+size_t engine_host_positions(uint8_t *out, size_t cap, uint16_t first)
+{
+    const size_t header = 6, per_led = 7;
+    if (cap < header)
+    {
+        return 0;
+    }
+    const uint16_t total = geometry.count();
+    if (first > total)
+    {
+        first = total;
+    }
+    size_t n = total - first;
+    n = std::min<size_t>(n, positions_per_frame);
+    n = std::min<size_t>(n, (cap - header) / per_led);
+    auto put16 = [](uint8_t *p, uint16_t v) {
+        p[0] = v & 0xFF;
+        p[1] = v >> 8;
+    };
+    auto mm = [](float v) {
+        return static_cast<uint16_t>(static_cast<int16_t>(std::clamp(std::lround(v), -32767L, 32767L)));
+    };
+    put16(out, total);
+    put16(out + 2, first);
+    put16(out + 4, static_cast<uint16_t>(n));
+    uint8_t *p = out + header;
+    for (size_t k = 0; k < n; k++, p += per_led)
+    {
+        const uint16_t i = static_cast<uint16_t>(first + k);
+        const bool has = geometry.has_position(i);
+        put16(p, has ? mm(geometry.x(i)) : 0);
+        put16(p + 2, has ? mm(geometry.y(i)) : 0);
+        put16(p + 4, has ? mm(geometry.z(i)) : 0);
+        p[6] = static_cast<uint8_t>(geometry.source(i));
+    }
+    return header + n * per_led;
 }
 
 void engine_host_frame(uint64_t now_us, uint32_t *words, size_t count)

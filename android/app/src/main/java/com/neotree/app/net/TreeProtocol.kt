@@ -35,6 +35,8 @@ object TreeProtocol {
     const val REPLY_FX = 0x87
     /** [0x88][JSON]: the schedule (reply to SCHEDULE, and after every LIBRARY frame). */
     const val REPLY_SCHEDULE = 0x88
+    /** Binary: a page of the LED positions the tree's engine uses (reply to POSITIONS, PositionsAssembler). */
+    const val REPLY_POSITIONS = 0x89
 
     private const val NOOP = 0
     private const val COLOR_GROUP_RGB_UPDATE = 2
@@ -71,6 +73,7 @@ object TreeProtocol {
     private const val SCHEDULE_DELETE = 51
     private const val SCHEDULE_RUN = 52
     private const val SCHEDULE = 53
+    private const val POSITIONS = 54
     private const val TARGET_LEN = 24
     const val BRUSH_LEN = 14
 
@@ -166,6 +169,9 @@ object TreeProtocol {
     // ---- the schedule (engine/include/neotree/schedule.hpp) ----
 
     fun schedule(): ByteArray = byteArrayOf(SCHEDULE.toByte())
+
+    /** Asks for a page of LED positions starting at LED [first] (REPLY_POSITIONS comes just before the ACK). */
+    fun positions(first: Int): ByteArray = byteArrayOf(POSITIONS.toByte(), (first and 0xFF).toByte(), (first shr 8).toByte())
 
     /** Sets timer [index] (the count adds one). */
     fun scheduleTimer(index: Int, t: TimerInfo): ByteArray = message(12) {
@@ -404,6 +410,7 @@ object TreeProtocol {
         51 -> "SCHEDULE_DELETE"
         52 -> "SCHEDULE_RUN"
         53 -> "SCHEDULE"
+        54 -> "POSITIONS"
         else -> "TYPE_$type"
     }
 

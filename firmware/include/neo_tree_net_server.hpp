@@ -28,6 +28,12 @@
 //                                              a frame or so after that command's ACK
 //   SCHEDULE [0x88][JSON]                      the schedule: reply to SCHEDULE, and sent after
 //                                              every LIBRARY frame (reply or push)
+//   POSITIONS [0x89][u16 total][u16 first][u16 count]
+//            then count x [i16 x][i16 y][i16 z][u8 source]   (all LE)
+//                                              reply to POSITIONS: LEDs first..first+count-1
+//                                              as the engine has them - mm, z up, the trunk on
+//                                              the z axis; source 0 none (no position), 1 mapped,
+//                                              2 synthetic. Pages of up to positions_per_frame.
 // ACK means "accepted onto the command queue", not "already applied".
 //
 // Stream channel: UDP port net_stream_port, for high-rate input where only
@@ -59,6 +65,7 @@ enum class net_reply_type : uint8_t
     FX_SCHEMA = 0x86, // [0x86][JSON] - reply to FX_SCHEMA (effect_schema_json)
     FX = 0x87,       // [0x87][JSON] - reply to FX_GET (effect_section_json of the draft)
     SCHEDULE = 0x88, // [0x88][JSON] - reply to SCHEDULE and after LIBRARY (Library::describe_schedule)
+    POSITIONS = 0x89, // binary - reply to POSITIONS: a page of LED positions (engine_host_positions)
 };
 
 enum class net_status : uint8_t

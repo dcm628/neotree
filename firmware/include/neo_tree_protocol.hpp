@@ -121,10 +121,15 @@ enum class serial_msg_type : uint8_t
     SCHEDULE_DELETE,// 51: [0 = a timer, 1 = an event][index]
     SCHEDULE_RUN,   // 52: [event index, 0xFF = end the running event] - try an event now
     SCHEDULE,       // 53: -> [0x88][JSON]: the schedule (also sent after every LIBRARY frame)
+    // Network only: [u16 LE first LED] -> [0x89] a page of the LED positions
+    // the engine is using (neo_tree_net_server.hpp). Up to positions_per_frame
+    // LEDs a page; ask again from first + count until total.
+    POSITIONS,      // 54
 };
 
 // Number of defined command types - anything >= this is unknown.
-const uint8_t serial_msg_type_count = static_cast<uint8_t>(serial_msg_type::SCHEDULE) + 1;
+const uint8_t serial_msg_type_count = static_cast<uint8_t>(serial_msg_type::POSITIONS) + 1;
+const uint16_t positions_per_frame = 500;
 const size_t schedule_event_len = 62;
 const size_t protocol_time_zone_max = 63;
 

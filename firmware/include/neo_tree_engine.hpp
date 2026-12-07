@@ -113,6 +113,13 @@ void engine_host_set_output(bool enabled);
 // core0. Safe from either core; changes with the library's revision.
 size_t engine_host_schedule_json(char *out, size_t cap);
 
+// A page of the LED positions the engine uses, for the POSITIONS reply
+// (neo_tree_net_server.hpp has the format): LEDs from `first`, as many as fit
+// in cap and positions_per_frame. Read from core1: the geometry is built at
+// boot and only rebuilt when positions are written, so at worst one page
+// catches a rebuild part-way (the app asks again on its next connect).
+size_t engine_host_positions(uint8_t *out, size_t cap, uint16_t first);
+
 // Legacy color commands -> Canvas edits. Same semantics as the pre-engine
 // RGB_LED_3D handlers they replace: "paint" is the per-LED overlay,
 // "background" what shows wherever nothing is painted.

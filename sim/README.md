@@ -51,9 +51,11 @@ height), R restart.
 
 ## LED positions
 
-`data/tree_positions.csv` holds the 233 mapped positions from the firmware's
-current map plus synthetic stand-ins for the other 767, drawn to match the
-measured height and radius spread. Regenerate it after the map changes:
+`data/tree_positions.csv` holds the firmware's current map (all 1000 LEDs
+since 2026-12-06; any unmapped ones get synthetic stand-ins drawn to match the
+measured height and radius spread). The Android app doesn't use this file: it
+asks the tree for its positions (POSITIONS) on every connect. Regenerate it
+after the map changes:
 
 ```powershell
 python mapping\generate_sim_positions.py

@@ -1225,3 +1225,16 @@ mode for now.
 | Persistence buffers and transition snapshots (up to ~6 × 12 KB) | ~72 KB |
 | Rules, templates, emitters, layers, slots | < 16 KB |
 | **Total** | **~170 KB of 520 KB** (to be checked against current usage in M1) |
+
+**LED positions from the tree (2026-12-06):** the app no longer bakes
+`sim/data/tree_positions.csv` into the APK.
+- **Protocol:** POSITIONS 54 `[u16 first LED]` → `[0x89][u16 total][u16
+  first][u16 count]` then `count × [i16 x][i16 y][i16 z][u8 source]` (mm,
+  LE; source 0 none / 1 mapped / 2 synthetic). Answered on core1 from the
+  engine's own geometry (`engine_host_positions`), up to 500 LEDs a page.
+  All 1000 come in two pages, ~36 ms over WiFi, within 0.5 mm of the header.
+- **App:** every connect fetches them (`TreeConnection.fetchPositions`,
+  `PositionsAssembler`) and keeps a copy in the app's files as a
+  tree_positions.csv-format file, shown while not connected. Firmware without
+  POSITIONS (UNKNOWN_TYPE) keeps the copy; with none, the Renderer and Play
+  pages say why. `neotree_net.positions()` does the same from Python.

@@ -76,7 +76,7 @@ fun RendererScreen(vm: TreeViewModel, contentPadding: PaddingValues) {
         val loaded = result?.getOrNull()
         when {
             loaded != null -> TreeView(loaded, vm.rendererFrames)
-            result == null -> Text("Loading LED positions…", color = HUD_DIM, modifier = Modifier.align(Alignment.Center))
+            result == null -> Text("Connect to the tree to load its LED positions…", color = HUD_DIM, modifier = Modifier.align(Alignment.Center))
             else -> Text(
                 "Couldn't load LED positions: ${result.exceptionOrNull()?.message}",
                 color = MaterialTheme.colorScheme.error,
