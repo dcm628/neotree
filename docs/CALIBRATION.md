@@ -332,13 +332,18 @@ On sweeps 21-23 (all with `--redetect relaxed_p20`):
 ### Tape check and map round 3 (2026-12-07, flashed)
 
 With the pylons still at S5/S6 after sweep 23, the user measured pylon A at
-200 cm from the tree's centre trunk post. `map_round.py solve` now prints each
+about 200 cm from the tree's centre trunk post. That's eyeballed to the front
+of the camera, and nothing in the data shows the trunk itself: the map's trunk
+axis is the centre of the stations' circle. So it's a rough reference
+(~+-5%), not ground truth. What makes round 3's scale trustworthy is that the
+board, the best LEDs alone (no board) and all the LEDs (no wiring constraint)
+agree within ~1%. The tape agrees with them and not with round 2. `map_round.py solve` now prints each
 pylon's horizontal distance from the map's trunk axis (the stations' circle
 centre) and from the LEDs' centre:
 
 | Pylon A at S5 | Trunk axis | LEDs' centre |
 |---|---|---|
-| Tape | 2000 mm | |
+| Tape (eyeballed, rough) | ~2000 mm | |
 | Board-anchored, no wiring constraint | 1982 mm (-0.9%) | 2039 mm (+2.0%) |
 | Round 2 | 1811 mm (-9.5%) | 1851 mm (-7.5%) |
 
