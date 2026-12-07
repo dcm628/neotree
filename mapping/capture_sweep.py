@@ -592,7 +592,7 @@ def main():
                              "detection level whose centroids go to the DB, as before; each extra level "
                              "re-lights the same LED and only saves frames (a dim, unsaturated spot to "
                              "centroid later). e.g. 255 (no dim pass), 255,32, 255,64,16")
-    parser.add_argument('--level-samples', type=int, default=2,
+    parser.add_argument('--level-samples', type=int, default=1,
                         help="frames saved per camera at each extra level")
     parser.add_argument('--image-root', default=sweep_images.DEFAULT_IMAGE_ROOT,
                         help="where sweep_<id>/ image folders go")

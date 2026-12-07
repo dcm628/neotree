@@ -164,7 +164,8 @@ because the tree gets decorated (and its LEDs move) after a session:
   the extra-level frames, plus `tree_off` / `tree_dim` whole-tree frames at
   the start. `manifest.json` records the serials, settings and levels.
 - **A dim pass** (`--levels 255,32`, the default): after the full-white
-  detection, the same LED is re-lit at 32 and 2 frames per camera are saved.
+  detection, the same LED is re-lit at 32 and 1 frame per camera is saved
+  (`--level-samples`; an unsaturated spot centroids well from one frame).
   Full white saturates into a big blob (median ~140 px, 90th percentile
   ~960 px in sweep 18) pulled by glow and branch reflections; the dim spot is
   for a sharper centroid later. The progress lines report the dim level's
