@@ -234,6 +234,21 @@ def scale_report(b, res, rigs, pts, standoff):
           f"100 mm, {np.mean(steps > 110):.0%} over 110, {np.mean(steps > 120):.0%} over 120")
 
 
+def station_distances(b, res, labels, Rt, origin, pts):
+    """Each pylon's horizontal distance to the trunk, for checking with a tape: from the
+    stations' circle centre (the map's trunk) and from the LEDs' own centre."""
+    Rc, tc = b._camera_transforms(res.station_R, res.station_t, res.rig_delta)
+    cams = np.array([Rt @ (-Rc[c].T @ tc[c] - origin) for c in range(len(Rc))])
+    xy = np.array([p[:2] for p in pts.values()])
+    led_centre = np.median(xy, axis=0)
+    print(f"pylon distances (horizontal, mm; the LEDs' centre is {np.hypot(*led_centre):.0f} mm from the map's trunk):")
+    for s_, label in enumerate(labels):
+        bc, tc_ = cams[2 * s_], cams[2 * s_ + 1]
+        mid = (bc[:2] + tc_[:2]) / 2
+        print(f"  {label}: {np.hypot(*mid):.0f} from the trunk axis, {np.hypot(*(mid - led_centre)):.0f} from the "
+              f"LEDs' centre (cameras {np.hypot(*bc[:2]):.0f} / {np.hypot(*tc_[:2]):.0f})")
+
+
 def similarity_scale(P, Q):
     """Scale that best maps point set P onto Q (after centring and rotation)."""
     Pc, Qc = P - P.mean(0), Q - Q.mean(0)
@@ -564,6 +579,7 @@ def cmd_solve(args):
         n = sum(1 for l in good if a <= l < bb)
         print(f"  output {a}-{bb - 1}: {n}/{bb - a} measured")
     scale_report(b, res, rigs, good, standoff)
+    station_distances(b, res, labels, Rt, origin, good)
     if args.no_write:
         return
     allp, filled = fill_gaps(good, args.max_gap)

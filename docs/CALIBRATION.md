@@ -329,6 +329,35 @@ On sweeps 21-23 (all with `--redetect relaxed_p20`):
 - For the board to decide this on its own, without the LEDs: an intrinsics
   session per camera at focus 30 (30+ views).
 
+### Tape check and map round 3 (2026-12-07, flashed)
+
+With the pylons still at S5/S6 after sweep 23, the user measured pylon A at
+200 cm from the tree's centre trunk post. `map_round.py solve` now prints each
+pylon's horizontal distance from the map's trunk axis (the stations' circle
+centre) and from the LEDs' centre:
+
+| Pylon A at S5 | Trunk axis | LEDs' centre |
+|---|---|---|
+| Tape | 2000 mm | |
+| Board-anchored, no wiring constraint | 1982 mm (-0.9%) | 2039 mm (+2.0%) |
+| Round 2 | 1811 mm (-9.5%) | 1851 mm (-7.5%) |
+
+Flashed as round 3:
+- The command:
+  `map_round.py solve --sweeps 21 22 23 --redetect relaxed_p20 --boards 'p2_*'
+  --share-intrinsics --board-sigma-px 0.15 --wire-limit-mm 0`.
+- 976 measured, 23 filled, 1 unmapped. Board corners 0.16 px, LEDs 1.16 px,
+  sigma median 2.6 mm.
+- Stations 2.02 m out, LEDs up to 1.81 m.
+- The positions fingerprint is a6fc26c0.
+
+Two limits found along the way:
+- Some LEDs come out below the floor (to -46 mm). The floor is still the
+  assumed 650 mm bottom-camera height, so a tape on a bottom lens would fix it.
+- The header stores angles in whole degrees: up to ~4 mm at a 460 mm radius,
+  ~8 mm at 900. Served positions differ from the solve by median 2.1 mm, max
+  9.2 mm.
+
 ### Session day — phase 1
 
 1. **Aim the rig for phase 1.** Pylons with cameras at about 1.30 m and
