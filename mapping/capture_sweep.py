@@ -591,7 +591,7 @@ def main():
     parser.add_argument('--station-a', default=None, help="where pylon A stands, e.g. S1 (for the record)")
     parser.add_argument('--station-b', default=None, help="where pylon B stands, e.g. S4")
     parser.add_argument('--calib-dir', default=geom.DEFAULT_CALIBRATION_DIR)
-    parser.add_argument('--levels', default="255,6",
+    parser.add_argument('--levels', default="255,6,1",
                         help="LED brightness levels (white, 0-255), comma separated. The FIRST is the "
                              "detection level whose centroids go to the DB, as before; each extra level "
                              "re-lights the same LED and only saves frames (a dim, unsaturated spot to "

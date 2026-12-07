@@ -246,7 +246,7 @@ def find_focus():
             return int(f)
 
 
-def station_pair(phase, a, b, focus, target, start_pylon="A"):
+def station_pair(phase, a, b, focus, target, start_pylon="A", board_order="AB"):
     setup = f"p{phase}_{a}{b}"
     ph = PHASES[phase]
     print("\n" + "=" * 72)
@@ -274,9 +274,10 @@ def station_pair(phase, a, b, focus, target, start_pylon="A"):
         "TILTED: the same distance and height, moved a little, with the board turned ~25 deg left or right "
         "(or tipped back ~20 deg) - well under 45 deg",
     ]
-    for pylon, top, bottom in (("A", CAMS["A_top"], CAMS["A_bottom"]), ("B", CAMS["B_top"], CAMS["B_bottom"])):
-        if pylon < start_pylon:
+    for pylon in board_order:
+        if start_pylon == "B" and pylon == "A":
             continue
+        top, bottom = CAMS[f"{pylon}_top"], CAMS[f"{pylon}_bottom"]
         station = a if pylon == "A" else b
         view_labels = [f"pylon {pylon} top ({station})", f"pylon {pylon} bottom ({station})"]
         n = 0
@@ -335,6 +336,8 @@ def main():
     parser.add_argument("--start-at", default=None, help="resume at this setup, e.g. p2_S3S4")
     parser.add_argument("--start-pylon", choices=["A", "B"], default="A",
                         help="with --start-at: B resumes at pylon B's board (aimed, pylon A's board kept)")
+    parser.add_argument("--board-order", choices=["AB", "BA"], default="AB",
+                        help="which pylon's board placements come first at each pair")
     parser.add_argument("--phase2-focus", type=int, default=30)
     parser.add_argument("--phase1-focus", type=int, default=None, help="skip the focus finder")
     parser.add_argument("--shared-target", type=int, default=1,
@@ -365,7 +368,7 @@ def main():
             focus[ph] = find_focus()
             print(f"Phase 1 focus: {focus[ph]} (resume later with --phase1-focus {focus[ph]})")
         if not station_pair(ph, a, b, focus[ph], args.shared_target,
-                            args.start_pylon if n_step == 0 else "A"):
+                            args.start_pylon if n_step == 0 else "A", args.board_order):
             print(f"\nStopped before finishing p{ph}_{a}{b}. Resume with --start-at p{ph}_{a}{b}"
                   + (f" --phase1-focus {focus['1']}" if focus["1"] else ""))
             return
