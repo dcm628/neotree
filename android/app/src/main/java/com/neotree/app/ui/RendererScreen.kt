@@ -21,7 +21,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -34,9 +36,14 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import com.neotree.app.TreeViewModel
 import com.neotree.app.render.ColorView
+import com.neotree.app.render.DisplayGamma
+import com.neotree.app.render.LedFrame
 import com.neotree.app.render.LedFrameSource
 import com.neotree.app.render.LedLayout
 import com.neotree.app.render.OrbitCamera
@@ -92,8 +99,16 @@ private fun TreeView(layout: LedLayout, frameSource: LedFrameSource) {
     val camera = rememberSaveable(stateSaver = CameraSaver) { mutableStateOf(OrbitCamera.framing(layout)) }
     var colorView by rememberSaveable { mutableStateOf(ColorView.OUTPUT) }
     // Read only inside the Canvas, so camera moves and new frames redraw
-    // without recomposing anything.
-    val frame = frameSource.frames.collectAsState()
+    // without recomposing anything. Collected only while the app is visible:
+    // collecting is what keeps the tree streaming.
+    val frame = remember(frameSource) { mutableStateOf<LedFrame?>(null) }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(frameSource, lifecycle) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            frameSource.frames.collect { frame.value = it }
+        }
+    }
+    val lightsOff by remember(frameSource) { derivedStateOf { frame.value?.lightsOn == false } }
     val cloud = remember(layout) { TreePointCloud(layout) }
 
     Box(Modifier.fillMaxSize()) {
@@ -118,14 +133,14 @@ private fun TreeView(layout: LedLayout, frameSource: LedFrameSource) {
                 var radiusMm = ViewerColors.DOT_MM
                 val argb = when (view) {
                     ColorView.OUTPUT -> {
-                        // Linear engine output shown directly, as the viewer does.
+                        // The LEDs' linear light, in screen color.
                         val led = cloud.ledIndex[s]
                         val c = if (rgb != null && led < rgb.size) rgb[led] and 0xFFFFFF else 0
                         if (c == 0) {
                             radiusMm = ViewerColors.UNLIT_DOT_MM
                             ViewerColors.UNLIT
                         } else {
-                            c or (0xFF shl 24)
+                            DisplayGamma.toScreenArgb(c)
                         }
                     }
                     ColorView.SOURCE -> cloud.sourceArgb[s]
@@ -148,6 +163,9 @@ private fun TreeView(layout: LedLayout, frameSource: LedFrameSource) {
             Text("colors: ${colorView.description}", style = MaterialTheme.typography.bodySmall, color = HUD_DIM)
             if (colorView == ColorView.OUTPUT) {
                 Text("frames: ${frameSource.label}", style = MaterialTheme.typography.bodySmall, color = HUD_DIM)
+                if (lightsOff) {
+                    Text("the tree's lights are switched off", style = MaterialTheme.typography.bodySmall, color = HUD_DIM)
+                }
             }
         }
         Row(

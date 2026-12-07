@@ -226,11 +226,11 @@ static size_t build_locked(char *out, size_t cap)
     net_server_diag_t nd = net_server_diag();
     j.raw(",\"net\":{\"clients\":%u,\"commands\":%u,\"accepts\":%u,\"accept_errors\":%u,\"writes_deferred\":%u,"
           "\"write_failures\":%u,\"overflow_closes\":%u,\"status_dropped\":%u,\"stream_rx\":%u,\"stream_old\":%u,"
-          "\"stream_bad\":%u}",
+          "\"stream_bad\":%u,\"frames_sent\":%u,\"frames_held\":%u}",
           (unsigned)net_server_client_count(), (unsigned)net_server_commands_received(), (unsigned)nd.accepts,
           (unsigned)nd.accept_errors, (unsigned)nd.writes_deferred, (unsigned)nd.write_failures,
           (unsigned)nd.overflow_closes, (unsigned)nd.status_dropped, (unsigned)nd.stream_rx, (unsigned)nd.stream_old,
-          (unsigned)nd.stream_bad);
+          (unsigned)nd.stream_bad, (unsigned)nd.frames_sent, (unsigned)nd.frames_held);
 
     j.raw(",\"lwip\":{\"heap_used\":%u,\"heap_max\":%u,\"heap_size\":%u,\"heap_errors\":%u}",
           (unsigned)lwip_stats.mem.used, (unsigned)lwip_stats.mem.max, (unsigned)lwip_stats.mem.avail,

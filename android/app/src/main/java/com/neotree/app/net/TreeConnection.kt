@@ -21,6 +21,7 @@ import java.net.InetSocketAddress
 import java.net.Socket
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import com.neotree.app.render.LedFrame
 import com.neotree.app.render.LedLayout
 import com.neotree.app.render.PositionsAssembler
 import org.json.JSONObject
@@ -91,6 +92,15 @@ class TreeConnection(private val scope: CoroutineScope) {
      * doesn't send one.
      */
     val positionsCrc: StateFlow<Long?> = _positionsCrc.asStateFlow()
+
+    private val _frame = MutableStateFlow<LedFrame?>(null)
+    /** The newest LED colors the tree pushed (FRAMES streaming); null when none / not connected. */
+    val frame: StateFlow<LedFrame?> = _frame.asStateFlow()
+
+    /** Forgets the last pushed frame (before asking for a new stream, so a stale one isn't shown). */
+    fun clearFrame() {
+        _frame.value = null
+    }
 
     private val _fxSchema = MutableStateFlow<Map<EffectSection, FxSectionSchema>>(emptyMap())
     /** The custom-effect schema, by section, as FX_SCHEMA replies arrive. */
@@ -257,6 +267,7 @@ class TreeConnection(private val scope: CoroutineScope) {
         socket = null
         output = null
         _positionsCrc.value = null
+        _frame.value = null
         _state.value = State.Disconnected
     }
 
@@ -298,6 +309,9 @@ class TreeConnection(private val scope: CoroutineScope) {
                     runCatching { FxSectionSchema.parse(JSONObject(String(frame, 1, frame.size - 1, Charsets.UTF_8))) }
                         .onSuccess { s -> if (s != null) _fxSchema.update { it + (s.section to s) } }
                         .onFailure { log("FX_SCHEMA reply wasn't valid JSON (${frame.size}B)", ok = false) }
+                } else if (type == TreeProtocol.REPLY_FRAME) {
+                    // Up to 20+ a second: never logged.
+                    LedFrame.parseTreeFrame(frame)?.let { _frame.value = it }
                 } else if (type == TreeProtocol.REPLY_POSITIONS) {
                     positionsPage = frame
                 } else if (type == TreeProtocol.REPLY_POSITIONS_CHANGED && frame.size >= 5) {

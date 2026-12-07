@@ -126,10 +126,15 @@ enum class serial_msg_type : uint8_t
     // the engine is using (neo_tree_net_server.hpp). Up to positions_per_frame
     // LEDs a page; ask again from first + count until total.
     POSITIONS,      // 54
+    // Network only: [fps, 0 = stop] -> [0x8B] the LEDs' colors, pushed up to
+    // fps times a second (at most frames_fps_max) while it streams. One
+    // client at a time: a new request takes the stream over.
+    FRAMES,         // 55
 };
 
 // Number of defined command types - anything >= this is unknown.
-const uint8_t serial_msg_type_count = static_cast<uint8_t>(serial_msg_type::POSITIONS) + 1;
+const uint8_t serial_msg_type_count = static_cast<uint8_t>(serial_msg_type::FRAMES) + 1;
+const uint8_t frames_fps_max = 30;
 const uint16_t positions_per_frame = 500;
 const size_t schedule_event_len = 62;
 const size_t protocol_time_zone_max = 63;

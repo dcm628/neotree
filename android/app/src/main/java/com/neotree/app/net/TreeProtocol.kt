@@ -39,6 +39,8 @@ object TreeProtocol {
     const val REPLY_POSITIONS = 0x89
     /** [0x8A][u32 fingerprint]: pushed after SUBSCRIBE (positions) when the tree's LED positions change. */
     const val REPLY_POSITIONS_CHANGED = 0x8A
+    /** [0x8B][u32 frame number][u8 flags: bit 0 lights on][u16 count] then count x [r][g][b]: pushed while FRAMES streams. */
+    const val REPLY_FRAME = 0x8B
 
     private const val NOOP = 0
     private const val COLOR_GROUP_RGB_UPDATE = 2
@@ -76,6 +78,7 @@ object TreeProtocol {
     private const val SCHEDULE_RUN = 52
     private const val SCHEDULE = 53
     private const val POSITIONS = 54
+    private const val FRAMES = 55
     private const val TARGET_LEN = 24
     const val BRUSH_LEN = 14
 
@@ -174,6 +177,16 @@ object TreeProtocol {
 
     /** Asks for a page of LED positions starting at LED [first] (REPLY_POSITIONS comes just before the ACK). */
     fun positions(first: Int): ByteArray = byteArrayOf(POSITIONS.toByte(), (first and 0xFF).toByte(), (first shr 8).toByte())
+
+    /**
+     * Has the tree push its LEDs' colors ([REPLY_FRAME]) up to [fps] times a
+     * second (it caps it at 30); 0 stops. One connection at a time - this
+     * takes the stream over from any other.
+     */
+    fun frames(fps: Int): ByteArray = byteArrayOf(FRAMES.toByte(), fps.coerceIn(0, 30).toByte())
+
+    /** The Renderer page's live view rate. */
+    const val FRAMES_FPS = 20
 
     /** Sets timer [index] (the count adds one). */
     fun scheduleTimer(index: Int, t: TimerInfo): ByteArray = message(12) {
@@ -413,6 +426,7 @@ object TreeProtocol {
         52 -> "SCHEDULE_RUN"
         53 -> "SCHEDULE"
         54 -> "POSITIONS"
+        55 -> "FRAMES"
         else -> "TYPE_$type"
     }
 

@@ -79,6 +79,15 @@ neotree::LedGeometry geometry;
 neotree::Engine engine;
 neotree::Rgb8 frame[neotree::LedGeometry::max_leds];
 
+// FRAMES: core1 copies the colors straight out of frame, guarded by a
+// sequence count (a seqlock) instead of a copy of its own - RAM is tight: the
+// C heap must keep ~20 KB for libstdc++'s startup allocation, or malloc
+// panics at boot (2026-12-06). Odd while core0 renders into frame; frame
+// number = frames_seq / 2.
+volatile uint32_t frames_seq = 0;
+volatile uint16_t frames_count = 0;
+static_assert(sizeof(neotree::Rgb8) == 3, "FRAME sends frame as packed r g b");
+
 // The integer positions the legacy volume commands test against, exactly as
 // RGB_LED_3D holds them (refreshed at the same points: boot and config
 // reloads), so region edges fall on the same LEDs as before.
@@ -1002,6 +1011,30 @@ uint32_t engine_host_positions_crc()
     return positions_crc;
 }
 
+size_t engine_host_take_frame(uint8_t *out, size_t cap, uint32_t since)
+{
+    const uint32_t seq = frames_seq;
+    __dmb();
+    const uint16_t count = frames_count;
+    const size_t len = engine_frame_header + 3u * count;
+    const uint32_t number = seq / 2;
+    if ((seq & 1) != 0 || number == 0 || number == since || cap < len)
+    {
+        return 0;   // mid-render, none yet, nothing newer, or no room
+    }
+    out[0] = static_cast<uint8_t>(number);
+    out[1] = static_cast<uint8_t>(number >> 8);
+    out[2] = static_cast<uint8_t>(number >> 16);
+    out[3] = static_cast<uint8_t>(number >> 24);
+    out[4] = tree_output_enabled ? 1 : 0;
+    out[5] = static_cast<uint8_t>(count);
+    out[6] = static_cast<uint8_t>(count >> 8);
+    memcpy(out + engine_frame_header, frame, 3u * count);
+    __dmb();
+    // Rendered over while being copied: torn - the caller tries again.
+    return frames_seq == seq ? len : 0;
+}
+
 void engine_host_frame(uint64_t now_us, uint32_t *words, size_t count)
 {
     for (uint8_t i = 0; i < pending_count; i++)
@@ -1031,8 +1064,13 @@ void engine_host_frame(uint64_t now_us, uint32_t *words, size_t count)
     engine.advance((int64_t)(now_us - last_frame_us));
     last_frame_us = now_us;
     uint64_t t1 = time_us_64();
+    frames_seq = frames_seq + 1;   // odd: frame is being written
+    __dmb();
     engine.render_bytes(frame);
     size_t n = count < geometry.count() ? count : geometry.count();
+    frames_count = static_cast<uint16_t>(n);
+    __dmb();
+    frames_seq = frames_seq + 1;
     pack_words(words, n);
     for (size_t i = n; i < count; i++)
     {

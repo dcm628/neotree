@@ -39,6 +39,12 @@
 //                                              Pages with different fingerprints straddle a change.
 //   POSITIONS_CHANGED [0x8A][u32 fingerprint]  pushed to clients SUBSCRIBEd to positions when
 //                                              the positions change (a write, a reload)
+//   FRAME  [0x8B][u32 frame number][u8 flags: bit 0 lights on][u16 count]
+//          then count x [r][g][b]              pushed while FRAMES streams: the colors the
+//                                              engine sent the LEDs (after brightness and
+//                                              gamma). Newest only, never queued: skipped
+//                                              while the previous one is still unacknowledged,
+//                                              so frame numbers jump when the link is slow.
 // ACK means "accepted onto the command queue", not "already applied".
 //
 // Stream channel: UDP port net_stream_port, for high-rate input where only
@@ -72,6 +78,7 @@ enum class net_reply_type : uint8_t
     SCHEDULE = 0x88, // [0x88][JSON] - reply to SCHEDULE and after LIBRARY (Library::describe_schedule)
     POSITIONS = 0x89, // binary - reply to POSITIONS: a page of LED positions (engine_host_positions)
     POSITIONS_CHANGED = 0x8A, // [0x8A][u32 fingerprint] - pushed when the positions change
+    FRAME = 0x8B,    // binary - pushed while FRAMES streams: the LEDs' colors (engine_host_take_frame)
 };
 
 enum class net_status : uint8_t
@@ -109,6 +116,8 @@ struct net_server_diag_t
     uint32_t stream_rx;         // stream datagrams accepted
     uint32_t stream_old;        // ... dropped as older than one already seen
     uint32_t stream_bad;        // ... dropped as malformed or with an unknown token
+    uint32_t frames_sent;       // FRAME pushes sent
+    uint32_t frames_held;       // ... due but held back (previous one unacknowledged, or lwIP busy)
 };
 net_server_diag_t net_server_diag();
 // One heartbeat line of lwIP heap/pool usage and allocation failures.

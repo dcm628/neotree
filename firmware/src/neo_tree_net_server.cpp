@@ -1,5 +1,6 @@
 #include "neo_tree_net_server.hpp"
 #include "neotree/effect.hpp"
+#include "neotree/geometry.hpp"
 #include "neotree/modes.hpp"
 
 #include <stdio.h>
@@ -73,12 +74,18 @@ struct client_slot
     uint32_t stream_token;
     uint16_t stream_seq;
     bool stream_seen;
+    // FRAMES: this client's stream (0 = not streaming; one client at a
+    // time), when the next frame is due, and the last frame number sent.
+    uint32_t frames_interval_us;
+    uint64_t frames_due_us;
+    uint32_t frames_sent;
 };
 
 static client_slot clients[net_server_max_clients];
 static struct tcp_pcb *listen_pcb = nullptr;
 static struct udp_pcb *stream_pcb = nullptr;
 static volatile bool push_requested = false;   // a client just subscribed
+static volatile bool frames_streaming = false;  // some client's frames_interval_us != 0
 static volatile uint32_t commands_received = 0;
 static volatile net_server_diag_t diag = {};
 
@@ -217,6 +224,11 @@ static void reset_slot(client_slot *c)
     c->push_now = 0;
     c->stream_token = 0;
     c->stream_seen = false;
+    if (c->frames_interval_us != 0)
+    {
+        c->frames_interval_us = 0;
+        frames_streaming = false;
+    }
 }
 
 static void detach_callbacks(struct tcp_pcb *pcb)
@@ -355,6 +367,23 @@ static net_status handle_command(client_slot *c)
     if (type == static_cast<uint8_t>(serial_msg_type::POSITIONS))
     {
         send_reply(c, net_reply_type::POSITIONS, static_cast<uint16_t>(c->msg[1] | (c->msg[2] << 8)));
+        return net_status::QUEUED;
+    }
+    if (type == static_cast<uint8_t>(serial_msg_type::FRAMES))
+    {
+        // One stream at a time: this client takes it over.
+        const uint8_t fps = c->msg[1] < frames_fps_max ? c->msg[1] : frames_fps_max;
+        for (auto &other : clients)
+        {
+            other.frames_interval_us = 0;
+        }
+        if (fps != 0)
+        {
+            c->frames_interval_us = 1'000'000u / fps;
+            c->frames_due_us = time_us_64();
+            c->frames_sent = 0;
+        }
+        frames_streaming = fps != 0;
         return net_status::QUEUED;
     }
     if (type == static_cast<uint8_t>(serial_msg_type::SUBSCRIBE))
@@ -749,6 +778,74 @@ static void push_changes()
     }
 }
 
+// FRAMES: the newest frame to the streaming client when it's due. Never
+// queued and never behind replies: held back while the client's replies are
+// backlogged or its previous frame is still unacknowledged (so at most two
+// frames' worth of lwIP memory), and the next attempt sends whatever is
+// newest then. A slow link gets fewer frames, not later ones.
+static void push_frame()
+{
+    if (!frames_streaming)
+    {
+        return;
+    }
+    const uint64_t now = time_us_64();
+    cyw43_arch_lwip_begin();
+    for (auto &c : clients)
+    {
+        if (c.pcb == nullptr || c.frames_interval_us == 0 || now < c.frames_due_us)
+        {
+            continue;
+        }
+        const size_t frame_max = 3 + engine_frame_header + 3u * neotree::LedGeometry::max_leds;
+        const size_t in_flight = TCP_SND_BUF - tcp_sndbuf(c.pcb);
+        size_t len = 0;
+        if (c.pending_len == 0 && in_flight <= frame_max)
+        {
+            len = engine_host_take_frame(loop_frame + 3, sizeof(loop_frame) - 3, c.frames_sent);
+        }
+        if (len == 0)
+        {
+            // Held back, or nothing newer yet (the engine renders at its own
+            // rate): look again shortly.
+            if (c.pending_len != 0 || in_flight > frame_max)
+            {
+                diag.frames_held = diag.frames_held + 1;
+                c.frames_due_us = now + 5'000;
+            }
+            else
+            {
+                c.frames_due_us = now + 2'000;
+            }
+            continue;
+        }
+        const size_t payload = 1 + len;
+        loop_frame[0] = payload & 0xFF;
+        loop_frame[1] = payload >> 8;
+        loop_frame[2] = static_cast<uint8_t>(net_reply_type::FRAME);
+        if (tcp_write(c.pcb, loop_frame, 2 + payload, TCP_WRITE_FLAG_COPY) == ERR_OK)
+        {
+            flush(c.pcb);
+            c.frames_sent = loop_frame[3] | (loop_frame[4] << 8) | (loop_frame[5] << 16) |
+                            (static_cast<uint32_t>(loop_frame[6]) << 24);
+            diag.frames_sent = diag.frames_sent + 1;
+            // From the ideal time, so the rate doesn't drift - but no burst
+            // to catch up after a hold.
+            c.frames_due_us += c.frames_interval_us;
+            if (c.frames_due_us < now)
+            {
+                c.frames_due_us = now;
+            }
+        }
+        else
+        {
+            diag.frames_held = diag.frames_held + 1;
+            c.frames_due_us = now + 5'000;
+        }
+    }
+    cyw43_arch_lwip_end();
+}
+
 // An FX_GET reply core0 built: to the client that asked, or dropped if it's
 // gone. If it can't go yet it waits (and core0 builds no other).
 static void send_fx_reply()
@@ -775,6 +872,7 @@ void net_server_poll()
 {
     push_changes();
     send_fx_reply();
+    push_frame();
     while (event_tail != event_head)
     {
         const net_event &e = event_log[event_tail];
@@ -828,6 +926,8 @@ net_server_diag_t net_server_diag()
     d.stream_rx = diag.stream_rx;
     d.stream_old = diag.stream_old;
     d.stream_bad = diag.stream_bad;
+    d.frames_sent = diag.frames_sent;
+    d.frames_held = diag.frames_held;
     return d;
 }
 

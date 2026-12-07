@@ -124,6 +124,14 @@ size_t engine_host_positions(uint8_t *out, size_t cap, uint16_t first);
 // same fingerprint needn't fetch them again. Safe from either core.
 uint32_t engine_host_positions_crc();
 
+// FRAMES (net server, core1): copies the newest rendered frame, if its
+// number isn't since, as
+// [u32 frame number][u8 flags: bit 0 lights on][u16 count][count x r g b]
+// (LE). Returns the length; 0 if there's none newer, core0 is rendering
+// into it right now (try again shortly), or cap is too small.
+size_t engine_host_take_frame(uint8_t *out, size_t cap, uint32_t since);
+constexpr size_t engine_frame_header = 7;
+
 // Legacy color commands -> Canvas edits. Same semantics as the pre-engine
 // RGB_LED_3D handlers they replace: "paint" is the per-LED overlay,
 // "background" what shows wherever nothing is painted.

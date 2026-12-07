@@ -24,9 +24,9 @@ import com.neotree.app.net.TreeConnection
 import com.neotree.app.net.TreeDiscovery
 import com.neotree.app.net.TreeProtocol
 import com.neotree.app.net.TreeStatus
-import com.neotree.app.render.DarkFrameSource
 import com.neotree.app.render.LedFrameSource
 import com.neotree.app.render.LedLayout
+import com.neotree.app.render.TreeFrameSource
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
@@ -776,11 +776,10 @@ class TreeViewModel(app: Application) : AndroidViewModel(app) {
     val ledLayout: StateFlow<Result<LedLayout>?> = _ledLayout.asStateFlow()
 
     /**
-     * The renderer page's engine output. All dark for now, which is exactly
-     * what the engine renders until it has scene content; to be replaced by
-     * frames streamed from the tree. The page only reads the interface.
+     * The renderer page's engine output: the tree's LED colors, streamed
+     * while the page is on screen. The page only reads the interface.
      */
-    val rendererFrames: LedFrameSource = DarkFrameSource(TreeProtocol.STRING_LENGTHS.sum())
+    val rendererFrames: LedFrameSource = TreeFrameSource(connection, viewModelScope)
 
     private val positionsFile = File(app.filesDir, LedLayout.CSV_NAME)
     /** The fingerprint of the kept positions; null if there are none (or the tree sent none). */

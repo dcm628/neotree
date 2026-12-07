@@ -32,6 +32,7 @@ REPLY_FX = 0x87          # [0x87][JSON]: a section of the draft effect (FX_GET)
 REPLY_SCHEDULE = 0x88    # [0x88][JSON]: the schedule (SCHEDULE, and after every LIBRARY frame)
 REPLY_POSITIONS = 0x89   # binary: a page of LED positions (reply to POSITIONS, see positions())
 REPLY_POSITIONS_CHANGED = 0x8A  # [0x8A][u32 fingerprint]: pushed after subscribe(positions=True)
+REPLY_FRAME = 0x8B   # binary: the LEDs' colors, pushed while streaming (see frames())
 
 STATUS_REQUEST_MSG_TYPE = 18
 REBOOT_MSG_TYPE = 19
@@ -90,6 +91,7 @@ SCHEDULE_RUN_MSG_TYPE = 52
 SCHEDULE_MSG_TYPE = 53
 # [54][u16 LE first LED] -> REPLY_POSITIONS, network only (see positions()).
 POSITIONS_MSG_TYPE = 54
+FRAMES_MSG_TYPE = 55   # [fps, 0 = stop]: stream FRAME pushes (one client at a time)
 REPEATS = ["once", "yearly", "weekly"]
 EVENT_ACTIONS = ["preset", "show", "mode"]
 NAME_LEN = 20
@@ -178,6 +180,9 @@ class NeotreeNet:
                 self.positions_crc = struct.unpack_from("<I", frame, 1)[0]
                 self.pushed.append((time.time(), "positions", self.positions_crc))
                 continue
+            if frame and frame[0] == REPLY_FRAME:
+                self._keep_frame(frame)
+                continue
             if len(frame) != 3 or frame[0] != REPLY_ACK:
                 raise NeotreeNetError(f"expected ACK, got {frame!r}")
             return frame[1], STATUS_NAMES.get(frame[2], f"status {frame[2]}")
@@ -223,6 +228,20 @@ class NeotreeNet:
         self.positions_crc = crcs.pop() if crcs else self.positions_crc
         return out
 
+    def frames(self, fps=20):
+        """Starts (fps 1-30) or stops (0) the tree streaming the LEDs' colors
+        to this connection - one connection at a time; this takes it over.
+        Read them with wait_pushed(); the newest is in self.last_frame as
+        (frame number, lights on, [(r, g, b), ...]), and self.frames_seen
+        counts them."""
+        self.write(bytes([FRAMES_MSG_TYPE, fps]))
+
+    def _keep_frame(self, frame):
+        number, flags, count = struct.unpack_from("<IBH", frame, 1)
+        rgb = frame[8:8 + 3 * count]
+        self.last_frame = (number, bool(flags & 1), [tuple(rgb[3 * i:3 * i + 3]) for i in range(count)])
+        self.frames_seen = getattr(self, "frames_seen", 0) + 1
+
     def _keep_fx(self, frame):
         data = json.loads(frame[1:].decode("utf-8", errors="replace"))
         (self.fx_schema_seen if frame[0] == REPLY_FX_SCHEMA else self.fx_seen)[data["s"]] = data
@@ -263,6 +282,8 @@ class NeotreeNet:
                 elif frame and frame[0] == REPLY_POSITIONS_CHANGED:
                     self.positions_crc = struct.unpack_from("<I", frame, 1)[0]
                     self.pushed.append((time.time(), "positions", self.positions_crc))
+                elif frame and frame[0] == REPLY_FRAME:
+                    self._keep_frame(frame)
         finally:
             self.sock.settimeout(old)
         return self.pushed[start:]

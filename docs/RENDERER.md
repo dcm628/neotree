@@ -1251,3 +1251,30 @@ mode for now.
   without POSITIONS (UNKNOWN_TYPE) keeps the copy; with none, the Renderer
   and Play pages say why. `neotree_net.positions()` does the same from
   Python and checks the pages agree.
+
+**Live LED colors in the app (2026-12-06):** the Renderer page shows what the
+tree's LEDs are actually doing.
+- **Protocol:** FRAMES 55 `[fps]` (0 stops, capped at 30) → FRAME pushes
+  `[0x8B][u32 frame number][u8 flags: bit 0 lights on][u16 count]` then
+  `count × [r][g][b]`: the bytes sent to the LEDs (after brightness and gamma).
+  One connection streams at a time; a new FRAMES takes it over.
+- **Firmware:** no copy of the frame (RAM is tight, see below). core1 reads
+  the engine's `frame` directly under a seqlock (`frames_seq`, odd while core0
+  renders); a torn or mid-render read is just retried 2 ms later. Frames are
+  never queued: one is held back while the client's replies are backlogged or
+  two are unacknowledged, and the next attempt sends whatever is newest.
+  `net.frames_sent` / `net.frames_held` in the status report.
+- **Measured from the Pi at 20 fps:** 17.6 fps delivered (the in-flight
+  limit), LED output unchanged (~60 fps, no underflows, no new loop stalls),
+  lwIP heap peak 9.8 KB of 16 KB. A second client asking takes the stream over
+  after at most one more frame to the first.
+- **App:** `TreeFrameSource` asks for 20 fps while the Renderer page is
+  collecting (lifecycle STARTED, so not in the background; 2 s grace for
+  rotations), again after reconnects, and sends FRAMES 0 when it stops. The
+  LED bytes are linear light, so they're drawn through an sRGB table
+  (`DisplayGamma`); raw, dim LEDs look far too dark on a screen.
+- **RAM at boot:** the C heap (RAM after .bss, ~24 KB) must keep room for
+  libstdc++'s emergency exception pool, allocated at startup; with 9 or 17 KB
+  free, `malloc` panicked before USB came up and the safety net parked the
+  board in BOOTSEL. Check `__bss_end__` in `build_pico2w/neo_tree.elf.map`
+  (heap = 0x20080000 minus it) before adding static buffers.
