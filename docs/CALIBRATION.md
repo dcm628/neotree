@@ -207,7 +207,8 @@ S1+S2, S3+S4, S5+S6 (setups `p2_S1S2` ... then `p1_S1S2` ...). For each pair
 it walks:
 1. **Aim:** a live, upright view of all four cameras with crosshairs; space
    when aimed.
-2. **Board,** lights on: one placement per pylon (A, then B; more offered),
+2. **Board,** lights on: two placements per pylon (A, then B), square-on then
+   tilted ~25 deg (more offered),
    each `capture_calibration_images.py --shared-target 1 --still-frames 5`
    with a live view (corners coloured by state), in its own folder
    `calib_images/<setup>_<pylon>[_n]`; it retries if both cameras didn't see it.

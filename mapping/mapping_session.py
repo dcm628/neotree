@@ -153,13 +153,20 @@ def station_pair(phase, a, b, focus, target):
         return False
 
     print("\n2. BOARD - room lights ON. Don't touch the cameras from here until the sweep is done.")
-    print("   One placement per pylon: the board where BOTH of that pylon's cameras see it, held still.")
+    print("   Two placements per pylon, held still where BOTH of its cameras see it: square-on, then tilted.")
+    placements = [
+        "SQUARE-ON: facing the pylon, about 0.8-1.1 m away, at the height midway between its two cameras",
+        "TILTED: the same distance and height, moved a little, with the board turned ~25 deg left or right "
+        "(or tipped back ~20 deg) - well under 45 deg",
+    ]
     boards = []
     for pylon, top, bottom in (("A", CAMS["A_top"], CAMS["A_bottom"]), ("B", CAMS["B_top"], CAMS["B_bottom"])):
         n = 0
+        k = 0
         while True:
-            ask(f"\n   Place the board for PYLON {pylon} (at {a if pylon == 'A' else b}), facing it, about 0.8-1.1 m "
-                f"away at the height midway between its two cameras. Enter to capture: ")
+            how = placements[k] if k < len(placements) else "ANOTHER: a new spot and angle, well under 45 deg"
+            ask(f"\n   PYLON {pylon} (at {a if pylon == 'A' else b}), placement {k + 1} - {how}. "
+                f"Enter to capture: ")
             placement_dir = board_dir(f"{setup}_{pylon}")
             run([sys.executable, "capture_calibration_images.py", "--out-dir", placement_dir,
                  "--cameras", str(top), str(bottom), "--pylon", f"{pylon}:{top}:{bottom}",
@@ -171,10 +178,15 @@ def station_pair(phase, a, b, focus, target):
                 boards.append(placement_dir)
             print(f"   pylon {pylon}: {got} pose(s) seen by both cameras in {placement_dir} ({n} at this station)")
             if got == 0:
-                if ask("   Not seen by both cameras. [r]etry or [s]kip this pylon? [r]: ", "r").lower().startswith("s"):
-                    break
+                if ask("   Not seen by both cameras. [r]etry or [s]kip this placement? [r]: ",
+                       "r").lower().startswith("s"):
+                    k += 1
+                    if k >= len(placements):
+                        break
                 continue
-            if not ask(f"   Another placement for pylon {pylon}? [y/N]: ").lower().startswith("y"):
+            k += 1
+            if k >= len(placements) and not ask(
+                    f"   Another placement for pylon {pylon}? [y/N]: ").lower().startswith("y"):
                 break
     out_dir = ", ".join(boards) or "none"
 
