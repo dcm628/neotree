@@ -7,10 +7,11 @@ each pair, so each pair is its own setup, e.g. p2_S1S2:
   1. AIM    - a live, upright view of all four cameras on the Pi's display,
               with crosshairs. Place the pylons, aim, then Enter in the
               terminal (or space in the window).
-  2. BOARD  - room lights ON. capture_calibration_images.py with a live view:
-              hold the board where BOTH cameras of one pylon see it, still,
-              in different places and tilts, until each pylon has its shared
-              poses; then the other pylon. Every frame is kept (PNG).
+  2. BOARD  - room lights ON. Two placements: the board where BOTH cameras
+              of pylon A see it, held still, then the same for pylon B
+              (capture_calibration_images.py with a live view; one folder per
+              placement, 5 frames per camera kept as PNG). Another placement
+              per pylon is offered each time.
   3. SWEEP  - room lights OFF, out of the cameras' view. capture_sweep.py with
               this pair's setup, stations, focus and LED range. Every frame is
               kept; the dim pass is on.
@@ -152,21 +153,30 @@ def station_pair(phase, a, b, focus, target):
         return False
 
     print("\n2. BOARD - room lights ON. Don't touch the cameras from here until the sweep is done.")
-    print("   Hold the board where BOTH cameras of pylon A see it, still, in different spots and tilts;")
-    print(f"   then the same for pylon B. It stops when each pylon has {target} shared poses (q in the window "
-          f"finishes early).")
-    while True:
-        out_dir = board_dir(setup)
-        run([sys.executable, "capture_calibration_images.py", "--out-dir", out_dir, "--focus", str(focus),
-             "--setup", setup, "--quick", "--shared-target", str(target)])
-        counts = shared_counts(out_dir)
-        print(f"   shared poses in {out_dir}: {counts}")
-        if counts and min(counts.values()) >= 8:
-            break
-        choice = ask("   Fewer than 8 shared poses for a pylon. [r]edo the board capture (a new folder) or "
-                     "[c]ontinue? [r]: ", "r").lower()
-        if choice.startswith("c"):
-            break
+    print("   One placement per pylon: the board where BOTH of that pylon's cameras see it, held still.")
+    boards = []
+    for pylon, top, bottom in (("A", CAMS["A_top"], CAMS["A_bottom"]), ("B", CAMS["B_top"], CAMS["B_bottom"])):
+        n = 0
+        while True:
+            ask(f"\n   Place the board for PYLON {pylon} (at {a if pylon == 'A' else b}), facing it, about 0.8-1.1 m "
+                f"away at the height midway between its two cameras. Enter to capture: ")
+            placement_dir = board_dir(f"{setup}_{pylon}")
+            run([sys.executable, "capture_calibration_images.py", "--out-dir", placement_dir,
+                 "--cameras", str(top), str(bottom), "--pylon", f"{pylon}:{top}:{bottom}",
+                 "--focus", str(focus), "--setup", setup, "--quick", "--shared-target", str(target),
+                 "--still-frames", "5"])
+            got = shared_counts(placement_dir).get(pylon, 0)
+            n += got
+            if got:
+                boards.append(placement_dir)
+            print(f"   pylon {pylon}: {got} pose(s) seen by both cameras in {placement_dir} ({n} at this station)")
+            if got == 0:
+                if ask("   Not seen by both cameras. [r]etry or [s]kip this pylon? [r]: ", "r").lower().startswith("s"):
+                    break
+                continue
+            if not ask(f"   Another placement for pylon {pylon}? [y/N]: ").lower().startswith("y"):
+                break
+    out_dir = ", ".join(boards) or "none"
 
     first, count = PHASES[phase]["leds"]
     print(f"\n3. SWEEP - LEDs {first}-{first + count - 1}.")
@@ -188,8 +198,8 @@ def main():
     parser.add_argument("--start-at", default=None, help="resume at this setup, e.g. p2_S3S4")
     parser.add_argument("--phase2-focus", type=int, default=30)
     parser.add_argument("--phase1-focus", type=int, default=None, help="skip the focus finder")
-    parser.add_argument("--shared-target", type=int, default=12,
-                        help="board poses both cameras of each pylon see together, per station pair")
+    parser.add_argument("--shared-target", type=int, default=1,
+                        help="still board poses both cameras of a pylon must see, per placement")
     args = parser.parse_args()
 
     steps = [(ph, a, b) for ph in args.phases.split(",") for a, b in PAIRS]

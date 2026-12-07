@@ -207,9 +207,10 @@ S1+S2, S3+S4, S5+S6 (setups `p2_S1S2` ... then `p1_S1S2` ...). For each pair
 it walks:
 1. **Aim:** a live, upright view of all four cameras with crosshairs; space
    when aimed.
-2. **Board,** lights on: `capture_calibration_images.py --shared-target 12`
-   with a live view (corners coloured by state). It counts the poses both
-   cameras of a pylon saw together, and offers a redo below 8.
+2. **Board,** lights on: one placement per pylon (A, then B; more offered),
+   each `capture_calibration_images.py --shared-target 1 --still-frames 5`
+   with a live view (corners coloured by state), in its own folder
+   `calib_images/<setup>_<pylon>[_n]`; it retries if both cameras didn't see it.
 3. **Sweep,** lights off: `capture_sweep.py` with the pair's setup,
    stations, focus and LED range (`--no-repeat`).
 - **Phase 2** (2.3 m, cameras ~0.65/1.25 m, focus 30) first, all 1000 LEDs.

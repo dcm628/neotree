@@ -193,6 +193,9 @@ def main():
     parser.add_argument('--shared-target', type=int, default=None,
                         help="stop once every pylon has this many poses that BOTH its cameras saw held "
                              "still together (for its stereo fit), instead of --target per camera")
+    parser.add_argument('--still-frames', type=int, default=1,
+                        help="frames kept per camera at each pose (the first is the one the calibration "
+                             "reads; the rest, pose###_<serial>_f<k>.png, are for averaging later)")
     parser.add_argument('--preview', action=argparse.BooleanOptionalAction, default=True,
                         help="live view of every camera on the Pi's display, with the detected corners")
     parser.add_argument('--stable-polls', type=int, default=3)
@@ -259,8 +262,8 @@ def main():
         return all(s.done(args.target, args.quick) for s in states)
     light = TreeLight(args.tree)
     if args.shared_target is not None:
-        print(f"\nHold the board where BOTH cameras of one pylon see it, still, then move it - different "
-              f"places, distances and tilts. Target: {args.shared_target} shared poses per pylon.\n")
+        print(f"\nHold the board still where BOTH cameras of the pylon see it (a new spot or tilt for each "
+              f"extra pose). Target: {args.shared_target} shared pose(s) per pylon.\n")
     else:
         print(f"\nWalk the board around what the cameras see; hold still to capture. "
               f"Target: {args.target} poses per camera over its whole view.\n")
@@ -299,6 +302,12 @@ def main():
                         if k == "still-new":
                             s.record(d)
                             new.append(s.info["serial"])
+                for k in range(1, args.still_frames):
+                    for s, c in zip(states, caps):
+                        f2 = neocam.capture_frame(c)
+                        if f2 is not None and s.info["serial"] in saved:
+                            cv2.imwrite(os.path.join(args.out_dir, f"pose{pose:03d}_{s.info['serial']}_f{k}.png"),
+                                        f2, [cv2.IMWRITE_PNG_COMPRESSION, 1])
                 manifest["poses"].append({"pose": pose, "saved": saved, "new": new})
                 for name, t, b in pylon_pairs:
                     if t in saved and b in saved:
