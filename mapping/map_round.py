@@ -280,13 +280,100 @@ def write_header(path, pts, measured, filled, note):
                 + "\n".join(lines) + "\n}};\n")
 
 
+def add_redetections(conn, sweeps, obs, method):
+    """Adds redetect.py's sightings (cameras/LEDs the live detector missed) to obs."""
+    station = {}
+    for sweep in sweeps:
+        for (pylon,) in conn.execute("SELECT pylon_id FROM pylon_placements WHERE sweep_id = ? ORDER BY pylon_id",
+                                     (sweep,)):
+            station[(sweep, pylon)] = len(station)
+    rows = conn.execute(
+        f"SELECT sweep_id, pylon_id, camera_position, led_position, pixel_x, pixel_y FROM redetections "
+        f"WHERE found = 1 AND method = ? AND sweep_id IN ({','.join('?' * len(sweeps))})", (method, *sweeps)).fetchall()
+    have = set(zip(obs.station.tolist(), obs.cam.tolist(), obs.led.tolist()))
+    add = [(station[(sw, py)], 0 if pos == "bottom" else 1, led, u, v) for sw, py, pos, led, u, v in rows
+           if (station[(sw, py)], 0 if pos == "bottom" else 1, led) not in have]
+    if not add:
+        return obs
+    a = np.array(add, dtype=np.float64)
+    return bundle.Observations(np.concatenate([obs.station, a[:, 0].astype(int)]),
+                               np.concatenate([obs.cam, a[:, 1].astype(int)]),
+                               np.concatenate([obs.led, a[:, 2].astype(int)]),
+                               np.vstack([obs.uv, a[:, 3:5]]))
+
+
+def consensus(b, obs, gate_px=3.0):
+    """Which sightings agree, per LED, given the cameras of a solved Bundle b (the
+    live-detection fit): for every pair of sightings from different cameras,
+    triangulate, count the sightings that reproject within gate_px, keep the
+    largest agreeing set (2+). A glow off a branch or a reflection seen by one
+    camera doesn't land on the same 3D point as the others."""
+    R, t, deltas, _X = b._unpack(b.x)
+    Rc, tc = b._camera_transforms(R, t, deltas)
+    intr = b._intrinsics(b.x)
+    ci = 2 * obs.station + obs.cam
+    key = b.cam_of_station[obs.station, obs.cam]
+    xn = np.zeros_like(obs.uv)
+    for k in set(key.tolist()):
+        m = key == k
+        fx, fy, cx, cy, k1, k2, p1, p2, k3 = intr[k]
+        K = np.array([[fx, 0, cx], [0, fy, cy], [0, 0, 1.0]])
+        xn[m] = cv2.undistortPoints(obs.uv[m].reshape(-1, 1, 2), K, np.array([k1, k2, p1, p2, k3])).reshape(-1, 2)
+    P = np.concatenate([Rc, tc[:, :, None]], axis=2)      # (cameras, 3, 4)
+    keep = np.zeros(len(obs.led), bool)
+    for led in np.unique(obs.led):
+        idx = np.nonzero(obs.led == led)[0]
+        if len(idx) < 2:
+            continue
+        best = None
+        for a in range(len(idx)):
+            for c in range(a + 1, len(idx)):
+                i, j = idx[a], idx[c]
+                if ci[i] == ci[j]:
+                    continue
+                A = np.array([xn[i, 0] * P[ci[i], 2] - P[ci[i], 0], xn[i, 1] * P[ci[i], 2] - P[ci[i], 1],
+                              xn[j, 0] * P[ci[j], 2] - P[ci[j], 0], xn[j, 1] * P[ci[j], 2] - P[ci[j], 1]])
+                X = np.linalg.svd(A)[2][-1]
+                if abs(X[3]) < 1e-12:
+                    continue
+                X = X[:3] / X[3]
+                Pc = np.einsum("nij,j->ni", Rc[ci[idx]], X) + tc[ci[idx]]
+                if (Pc[:, 2][[a, c]] <= 0).any():
+                    continue
+                err = np.linalg.norm(bundle._project(Pc, *intr[key[idx]].T) - obs.uv[idx], axis=1)
+                inl = (err < gate_px) & (Pc[:, 2] > 0)
+                score = (len(set(ci[idx][inl].tolist())), -err[inl].sum())
+                if best is None or score > best[0]:
+                    best = (score, inl)
+        if best is not None and best[0][0] >= 2:
+            keep[idx[best[1]]] = True
+    return keep
+
+
 def cmd_solve(args):
     conn = sweep_db.connect(args.db)
     rigs, station_rigs, labels, obs = map_phases.load_sweeps(conn, args.sweeps, args.calib_dir)
     print(f"{len(obs.led)} sightings of {len(set(obs.led.tolist()))} LEDs from {len(station_rigs)} stations")
+    n_live = len(obs.led)
+    if args.redetect:
+        obs = add_redetections(conn, args.sweeps, obs, args.redetect)
+        print(f"  + {len(obs.led) - n_live} re-detected sightings ({args.redetect}): {len(obs.led)} sightings of "
+              f"{len(set(obs.led.tolist()))} LEDs")
     for k, v in rigs.items():
         T = v.T_rel
         print(f"  rig {k}: baseline {np.linalg.norm(T):.0f} mm")
+    if args.redetect:
+        live = bundle.Observations(obs.station[:n_live], obs.cam[:n_live], obs.led[:n_live], obs.uv[:n_live])
+        b0 = bundle.Bundle(rigs, station_rigs, live, refine_rigs=True, rig_prior_mrad=args.rig_prior_mrad,
+                           refine_intrinsics=True, focal_prior=args.focal_prior, centre_prior_px=args.centre_prior_px,
+                           k_prior=(0.1, 0.2), wiring=bundle.wiring_limits(set(live.led.tolist())))
+        b0.solve()
+        ok = consensus(b0, obs)
+        print(f"  consensus with the live fit's cameras: live {ok[:n_live].sum()}/{n_live}, "
+              f"re-detected {ok[n_live:].sum()}/{len(ok) - n_live} sightings agree")
+        n_live = int(ok[:n_live].sum())
+        order = np.r_[np.nonzero(ok[:len(ok)])[0]]
+        obs = bundle.Observations(obs.station[order], obs.cam[order], obs.led[order], obs.uv[order])
     wiring = bundle.wiring_limits(set(obs.led.tolist()))
     b = bundle.Bundle(rigs, station_rigs, obs, refine_rigs=True, rig_prior_mrad=args.rig_prior_mrad,
                       refine_intrinsics=True, focal_prior=args.focal_prior, centre_prior_px=args.centre_prior_px,
@@ -300,6 +387,16 @@ def cmd_solve(args):
           f"{res.dropped} sightings rejected; stations per LED 1:{(nst == 1).sum()} 2:{(nst == 2).sum()} "
           f"3+:{(nst >= 3).sum()}; sigma median {np.median(fin):.1f} mm, 90% {np.percentile(fin, 90):.1f} mm")
     print(f"  {len(b.single_sighting)} LEDs seen by only one camera - not placeable")
+    if args.redetect:
+        # Fit of each kind of sighting: residuals at the solution, and how many the solve rejected.
+        r = b._residuals(b.x, np.ones(len(b.mask), bool))[:2 * len(b.mask)].reshape(-1, 2)
+        err = np.linalg.norm(r, axis=1)
+        live_keys = set(zip(obs.station[:n_live].tolist(), obs.cam[:n_live].tolist(), obs.led[:n_live].tolist()))
+        is_new = np.array([k not in live_keys for k in zip(b.obs.station.tolist(), b.obs.cam.tolist(), b.obs.led.tolist())])
+        for name, m in (("live", ~is_new), ("re-detected", is_new)):
+            e = err[m & b.mask]
+            print(f"  {name}: {m.sum()} sightings, {(m & ~b.mask).sum()} rejected (>3 px); kept ones fit within "
+                  f"median {np.median(e):.2f} px, 90% {np.percentile(e, 90):.2f} px")
     for k, v in res.rig_delta.items():
         print(f"  rig {k}: stereo angle corrected by {np.linalg.norm(v) * 1000:.1f} mrad")
     for k, v in res.intrinsics.items():
@@ -359,6 +456,7 @@ def main():
     s.add_argument("--max-sigma", type=float, default=25.0)
     s.add_argument("--max-radius", type=float, default=900.0)
     s.add_argument("--max-gap", type=int, default=6)
+    s.add_argument("--redetect", default=None, help="also use redetect.py's sightings of this method, e.g. relaxed_p20")
     s.add_argument("--csv", default=os.path.join(HERE, "positions_round1.csv"))
     s.add_argument("--header", default=os.path.join(HERE, "generated_pos_config_round1.hpp"))
     args = p.parse_args()

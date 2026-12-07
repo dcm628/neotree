@@ -223,6 +223,41 @@ it walks:
   --session calib_images/<setup>` for each setup, then `map_phases.py`.
 - Ornaments weigh branches down, so LEDs near the tips may move. A short
   re-sweep afterwards from a couple of stations would show by how much.
+- Map cameras by serial, never by `/dev/video` number: the numbers change
+  after a reboot or a USB drop. `--pylon-a TOP:BOTTOM` takes the ids.
+
+### First map from the phase-2 sweeps (2026-12-06)
+
+Sweeps 21 (S1+S2), 22 (S3+S4) and 23 (S5+S6), before any intrinsics session:
+1. `python3 map_round.py calib` - provisional intrinsics from each camera's
+   6-8 station board views (pooled across setups; the still frames of a pose
+   averaged), and each setup's stereo, into `calibration_round1/`.
+2. `python3 redetect.py run --sweeps 21 22 23` - re-detects, in the saved
+   frames, every sighting the live detector missed. The live one needs a
+   saturated (>= 250) blob of 20+ px, so it drops LEDs glowing through the
+   branches; the relaxed one takes a blurred peak >= 20 above the background,
+   rejects light spread over a surface (ring 12-20 px out > 40% of the peak,
+   below peak 150) and a second patch > 30 px away, and centroids the region
+   above 85% of the peak. On the live detector's own hits it agrees within
+   0.76 px median. Results in the `redetections` table.
+3. `python3 map_round.py solve --sweeps 21 22 23 --redetect relaxed_p20` -
+   fits the live detections first, then keeps, per LED, only the sightings
+   that agree on one 3D point with those cameras (3 px), then the joint fit
+   on those. Up comes from the pylons (bottom-to-top camera), the trunk from
+   the circle of stations, the floor from the lower cameras' 650 mm.
+
+Result (flashed): 976 LEDs measured, sigma median 2.4 mm (90% 4.0), 24
+filled, 0 unmapped. 3,008 of 6,812 re-detections agreed and fit like the
+live ones (0.96 vs 0.78 px). Without them: 533 measured. The live-only
+LEDs moved 5 mm median between the two.
+
+Notes:
+- Pylon A's labels were swapped in sweeps 21-22 (the stereo fit puts the
+  "top" camera 572 mm below the "bottom" one); the fit doesn't care.
+- Not yet settled: the stations come out 1.8 m from the trunk (set at
+  2.3 m), the tree 1.74 m tall, and a third of neighbouring LEDs over the
+  100 mm wiring limit. The scale is the board's (pylon baselines 575-579 mm).
+  Check with a tape measure.
 
 ### Session day — phase 1
 
