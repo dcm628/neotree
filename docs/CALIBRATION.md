@@ -201,16 +201,21 @@ pose. Only the sweeps need the undecorated tree; intrinsics (a full board
 session per focus) can be done any time after, since they don't depend on
 where the cameras point.
 
-For each station pair, e.g. phase 2 at S1+S4:
-```
-python3 capture_calibration_images.py --out-dir calib_images/p2_S1S4 --focus 30 --setup p2_S1S4 --target 10 --quick
-python3 capture_sweep.py --pylon-a-top 0 --pylon-a-bottom 2 --pylon-b-top 4 --pylon-b-bottom 6     --focus 30 --setup p2_S1S4 --station-a S1 --station-b S4
-```
-- **Phase 2** (2.3 m, cameras ~0.65/1.25 m, focus 30): S1S4, S2S5, S3S6,
-  all 1000 LEDs.
-- **Phase 1** (1.1 m, cameras ~1.30/1.90 m; focus F from
-  `board_check.py focus --distance-mm 1100`): the same with `--focus F`,
-  setups `p1_S1S4` etc., and `--start-led 500 --count 500`.
+**Run it with `python3 mapping_session.py`** at the Pi's desktop (venv
+active, from `mapping/`). Station pairs are neighbours, 60 degrees apart:
+S1+S2, S3+S4, S5+S6 (setups `p2_S1S2` ... then `p1_S1S2` ...). For each pair
+it walks:
+1. **Aim:** a live, upright view of all four cameras with crosshairs; space
+   when aimed.
+2. **Board,** lights on: `capture_calibration_images.py --shared-target 12`
+   with a live view (corners coloured by state). It counts the poses both
+   cameras of a pylon saw together, and offers a redo below 8.
+3. **Sweep,** lights off: `capture_sweep.py` with the pair's setup,
+   stations, focus and LED range (`--no-repeat`).
+- **Phase 2** (2.3 m, cameras ~0.65/1.25 m, focus 30) first, all 1000 LEDs.
+- **Phase 1** (1.1 m, cameras ~1.30/1.90 m) starts with the focus finder,
+  then LEDs 500-999.
+- Resume: `--start-at p1_S3S4 --phase1-focus F`.
 - Hold the board where both cameras of a pylon see it, for each pylon.
 - Afterwards: intrinsics at focus 30 and F, then `calibrate_stereo.py
   --session calib_images/<setup>` for each setup, then `map_phases.py`.

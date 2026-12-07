@@ -190,6 +190,11 @@ def main():
     parser.add_argument('--quick', action='store_true',
                         help="stop at --target poses without requiring coverage of the whole view "
                              "(for check_station.py)")
+    parser.add_argument('--shared-target', type=int, default=None,
+                        help="stop once every pylon has this many poses that BOTH its cameras saw held "
+                             "still together (for its stereo fit), instead of --target per camera")
+    parser.add_argument('--preview', action=argparse.BooleanOptionalAction, default=True,
+                        help="live view of every camera on the Pi's display, with the detected corners")
     parser.add_argument('--stable-polls', type=int, default=3)
     parser.add_argument('--max-minutes', type=float, default=40)
     parser.add_argument('--tree', default="192.168.0.213", help="the tree, for the status light ('' for none)")
@@ -234,9 +239,31 @@ def main():
 
     detector = calib.make_detector()
     states = [CameraState(info, args.width, args.height) for info in infos]
+    pylon_pairs = [(p["name"], p["top"], p["bottom"]) for p in manifest["pylons"]]
+    shared = {name: 0 for name, _t, _b in pylon_pairs}
+    preview = None
+    if args.preview:
+        try:
+            import session_preview as preview
+        except Exception as e:
+            print(f"(no preview: {e})")
+    role = {}
+    for name, t, b in pylon_pairs:
+        role[t], role[b] = f"{name} top", f"{name} bottom"
+    STATE_COLORS = {"none": (90, 90, 90), "moving": (0, 160, 255), "still-old": (200, 0, 140),
+                    "still-new": (0, 255, 0)}
+
+    def all_done():
+        if args.shared_target is not None:
+            return all(n >= args.shared_target for n in shared.values())
+        return all(s.done(args.target, args.quick) for s in states)
     light = TreeLight(args.tree)
-    print(f"\nWalk the board around what the cameras see; hold still to capture. "
-          f"Target: {args.target} poses per camera over its whole view.\n")
+    if args.shared_target is not None:
+        print(f"\nHold the board where BOTH cameras of one pylon see it, still, then move it - different "
+              f"places, distances and tilts. Target: {args.shared_target} shared poses per pylon.\n")
+    else:
+        print(f"\nWalk the board around what the cameras see; hold still to capture. "
+              f"Target: {args.target} poses per camera over its whole view.\n")
     t_end = time.time() + args.max_minutes * 60
     try:
         while time.time() < t_end:
@@ -246,6 +273,19 @@ def main():
             for s, d in zip(states, dets):
                 s.update(d)
             kinds = [s.classify(args.stable_polls) for s in states]
+            if preview:
+                def decorate(i, view, raw_w, dets=dets, kinds=kinds):
+                    color = STATE_COLORS.get(kinds[i], (255, 255, 255))
+                    for (x, y) in dets[i].values():
+                        cv2.circle(view, preview.to_view(x, y, raw_w), 2, color, -1)
+                    cv2.putText(view, f"{kinds[i]}  poses {len(states[i].captured)}", (6, view.shape[0] - 10),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1, cv2.LINE_AA)
+                labels = [f"{role.get(s.info['serial'], '?')} (cam{s.info['id']})" for s in states]
+                banner = "shared poses: " + ", ".join(f"pylon {n} {c}" for n, c in shared.items()) + \
+                    (f" / {args.shared_target}" if args.shared_target else "") + "   (q = finish)"
+                if preview.show(preview.tile(frames, labels, decorate), banner) == ord("q"):
+                    print("\nFinished from the preview window.")
+                    break
 
             if any(k == "still-new" for k in kinds):
                 pose = len(manifest["poses"])
@@ -260,11 +300,16 @@ def main():
                             s.record(d)
                             new.append(s.info["serial"])
                 manifest["poses"].append({"pose": pose, "saved": saved, "new": new})
+                for name, t, b in pylon_pairs:
+                    if t in saved and b in saved:
+                        shared[name] += 1
                 with open(manifest_path, "w") as fh:
                     json.dump(manifest, fh, indent=2)
                 light.show("capture")
                 summary = ", ".join(f"cam{s.info['id']} {len(s.captured)}" for s in states)
-                print(f"pose {pose}: saved {len(saved)} camera(s) - totals: {summary}", flush=True)
+                both = ", ".join(f"{n} {c}" for n, c in shared.items())
+                print(f"pose {pose}: saved {len(saved)} camera(s) - totals: {summary} - "
+                      f"shared per pylon: {both}", flush=True)
                 for s in states:
                     if s.info["serial"] in new and not s.done(args.target, args.quick):
                         gaps = s.missing_cells()
@@ -275,7 +320,7 @@ def main():
                     s.still_polls = 0   # the next pose needs a fresh hold
                 continue
 
-            if all(s.done(args.target, args.quick) for s in states):
+            if all_done():
                 light.show("done")
                 print("\nEvery camera has its poses. Done.")
                 time.sleep(2)
@@ -287,8 +332,11 @@ def main():
         for cap in caps:
             cap.release()
         light.close()
+        if preview:
+            preview.close()
 
     print(f"\n{len(manifest['poses'])} poses saved in {args.out_dir}")
+    print("shared poses (both cameras of a pylon): " + ", ".join(f"pylon {n} {c}" for n, c in shared.items()))
     for s in states:
         spread = max(s.sizes) / min(s.sizes) if s.sizes else 0
         print(f"  cam{s.info['id']} ({s.info['serial']}): {len(s.captured)} poses, "

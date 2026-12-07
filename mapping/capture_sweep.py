@@ -608,6 +608,8 @@ def main():
     parser.add_argument('--parallel-drain', action=argparse.BooleanOptionalAction, default=True,
                         help="wait for each camera's fresh frame on its own thread (default) instead of "
                              "round-robin - ~3x faster per LED state change with 4 cameras")
+    parser.add_argument('--no-repeat', action='store_true',
+                        help="one sweep, no 'relocate and run another?' prompt (mapping_session.py)")
     parser.add_argument('--tree-host', default="192.168.0.213",
                         help="the tree's address, for the pre-flight check over WiFi")
     args = parser.parse_args()
@@ -723,6 +725,8 @@ def main():
                 print(f"Sweep {sweep_id} done in {elapsed:.1f}s ({per_led:.3f}s/LED)")
                 print_summary(conn, sweep_id, len(led_positions))
 
+                if args.no_repeat:
+                    break
                 answer = input("\nRelocate pylon(s) and run another sweep? [y/N]: ").strip().lower()
                 if answer != 'y':
                     break
