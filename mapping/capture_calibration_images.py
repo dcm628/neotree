@@ -226,6 +226,10 @@ def main():
         "pylons": [{"name": n, "top": by_id[int(t)]["serial"], "bottom": by_id[int(b)]["serial"]}
                    for n, t, b in (p.split(":") for p in pylons)],
         "poses": [],
+        # Every camera's frame is kept at every pose, lossless, so the board
+        # can be re-detected later with other settings ("saved" = the cameras
+        # that saw it held still, which the calibration uses).
+        "image_ext": ".png",
     }
 
     detector = calib.make_detector()
@@ -247,8 +251,10 @@ def main():
                 pose = len(manifest["poses"])
                 saved, new = [], []
                 for s, f, d, k in zip(states, frames, dets, kinds):
+                    if f is not None:
+                        cv2.imwrite(os.path.join(args.out_dir, f"pose{pose:03d}_{s.info['serial']}.png"), f,
+                                    [cv2.IMWRITE_PNG_COMPRESSION, 1])
                     if k in ("still-new", "still-old"):
-                        cv2.imwrite(os.path.join(args.out_dir, f"pose{pose:03d}_{s.info['serial']}.jpg"), f)
                         saved.append(s.info["serial"])
                         if k == "still-new":
                             s.record(d)

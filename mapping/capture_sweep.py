@@ -67,8 +67,22 @@ import sweep_db
 # write_string() refresh actually pushing it to the physical LEDs.
 LED_REFRESH_MARGIN_S = 0.029
 
-# Set from --parallel-drain in main(): neocam.drain_until_live_parallel or neocam.drain_until_live.
+# Set from --wait / --parallel-drain in main().
 DRAIN = neocam.drain_until_live
+WAIT_MODE = "timestamp"
+FRESH_AGE_MS = 130.0
+
+
+def settle(caps, t_cmd_ms, max_s):
+    """After an LED command sent at t_cmd_ms: wait until every camera's next
+    frame shows the new state. 'timestamp' (default): the first frame stamped
+    FRESH_AGE_MS after the command (neocam.wait_fresh). 'latency': the older
+    LED-refresh sleep plus read-latency drain."""
+    if WAIT_MODE == "timestamp":
+        neocam.wait_fresh(caps, t_cmd_ms, FRESH_AGE_MS, max_duration_s=max_s)
+    else:
+        time.sleep(LED_REFRESH_MARGIN_S)
+        DRAIN(caps, max_duration_s=max_s)
 
 
 def compute_min_dwell_s(exposure_v4l2_units, fps, num_cameras=1,
@@ -288,9 +302,9 @@ def capture_extra_levels(pylons, all_caps, i, levels, samples, backgrounds, foun
     brightness near each full-level detection, to show whether a level is
     still saturating or too faint."""
     for level in levels:
+        t_cmd = neocam.now_ms()
         neoser.write_tree_single_led(neoser.ser, 1, i, level, level, level)
-        time.sleep(LED_REFRESH_MARGIN_S)
-        DRAIN(all_caps, max_duration_s=max_dwell_s)
+        settle(all_caps, t_cmd, max_dwell_s)
         for pylon in pylons:
             top_bg, bottom_bg = backgrounds[pylon["pylon_id"]]
             for pos, cap, bg in (("top", pylon["top_cap"], top_bg), ("bottom", pylon["bottom_cap"], bottom_bg)):
@@ -384,9 +398,9 @@ def run_sweep(conn, sweep_id, pylons, led_positions, max_dwell_s, max_background
     level_peaks = {}
     try:
         for walked, i in enumerate(led_positions, start=1):
+            t_cmd = neocam.now_ms()
             neoser.write_tree_all_led(neoser.ser, 3, 0, 0, 0)
-            time.sleep(LED_REFRESH_MARGIN_S)
-            DRAIN(all_caps, max_duration_s=max_background_dwell_s)
+            settle(all_caps, t_cmd, max_background_dwell_s)
             if threaded:
                 bg_futures = {p["pylon_id"]: executor.submit(capture_background_frames, p) for p in pylons}
                 backgrounds = {pid: f.result() for pid, f in bg_futures.items()}
@@ -396,9 +410,9 @@ def run_sweep(conn, sweep_id, pylons, led_positions, max_dwell_s, max_background
                 saver.save(f"{pid}_top", f"led{i:04d}_bg", top_bg)
                 saver.save(f"{pid}_bottom", f"led{i:04d}_bg", bottom_bg)
 
+            t_cmd = neocam.now_ms()
             neoser.write_tree_single_led(neoser.ser, 1, i, level, level, level)
-            time.sleep(LED_REFRESH_MARGIN_S)
-            DRAIN(all_caps, max_duration_s=max_dwell_s)
+            settle(all_caps, t_cmd, max_dwell_s)
 
             if threaded:
                 lit_futures = {}
@@ -423,7 +437,10 @@ def run_sweep(conn, sweep_id, pylons, led_positions, max_dwell_s, max_background
                     obs_by_pylon[pylon["pylon_id"]] = obs_raw
                     record_pylon_observations(conn, sweep_id, pylon, i, obs_raw, pixel_sigma_px)
 
-            if extra_levels:
+            # The dim pass only where some camera saw something at full level:
+            # an LED hidden from this station gains nothing from a dim frame.
+            seen_any = any(o[2] > 0 for obs_raw in obs_by_pylon.values() for o in obs_raw.values())
+            if extra_levels and seen_any:
                 found = {f"{pid}_{pos}": (o[0], o[1]) for pid, obs_raw in obs_by_pylon.items()
                          for pos, o in obs_raw.items() if o[0] is not None}
                 capture_extra_levels(pylons, all_caps, i, extra_levels, level_samples, backgrounds,
@@ -488,9 +505,9 @@ def capture_tree_frames(pylons, saver, max_dwell_s, dim_level=16):
     station, for finding the trunk/silhouette later."""
     all_caps = [cap for p in pylons for cap in (p["top_cap"], p["bottom_cap"])]
     for name, value in (("tree_off", 0), ("tree_dim", dim_level)):
+        t_cmd = neocam.now_ms()
         neoser.write_tree_all_led(neoser.ser, 3, value, value, value)
-        time.sleep(LED_REFRESH_MARGIN_S)
-        DRAIN(all_caps, max_duration_s=max_dwell_s)
+        settle(all_caps, t_cmd, max_dwell_s)
         for pylon in pylons:
             for pos in ("top", "bottom"):
                 saver.save(f"{pylon['pylon_id']}_{pos}", name, neocam.capture_frame(pylon[f"{pos}_cap"]))
@@ -581,14 +598,22 @@ def main():
                         help="where sweep_<id>/ image folders go")
     parser.add_argument('--no-save-images', action='store_true',
                         help="don't keep the camera frames (centroids only, as before)")
+    parser.add_argument('--wait', choices=["timestamp", "latency"], default="timestamp",
+                        help="how to know a camera frame shows the new LED state: 'timestamp' (default) - the "
+                             "first frame stamped --fresh-age-ms after the command; 'latency' - the older "
+                             "read-latency drain")
+    parser.add_argument('--fresh-age-ms', type=float, default=130.0,
+                        help="frames stamped at least this long after an LED command count as fresh "
+                             "(measured boundary ~98 ms on the C920e, ~55 ms on the C920s)")
     parser.add_argument('--parallel-drain', action=argparse.BooleanOptionalAction, default=True,
                         help="wait for each camera's fresh frame on its own thread (default) instead of "
                              "round-robin - ~3x faster per LED state change with 4 cameras")
     parser.add_argument('--tree-host', default="192.168.0.213",
                         help="the tree's address, for the pre-flight check over WiFi")
     args = parser.parse_args()
-    global DRAIN
+    global DRAIN, WAIT_MODE, FRESH_AGE_MS
     DRAIN = neocam.drain_until_live_parallel if args.parallel_drain else neocam.drain_until_live
+    WAIT_MODE, FRESH_AGE_MS = args.wait, args.fresh_age_ms
     levels = [int(v) for v in args.levels.split(",") if v.strip()]
     if not levels or any(not 1 <= v <= 255 for v in levels):
         parser.error("--levels must be 1-255")
@@ -659,6 +684,8 @@ def main():
                     "notes": args.notes, "setup": args.setup,
                     "levels": levels, "detection_level": levels[0], "level_samples": args.level_samples,
                     "average_samples": args.average_samples, "retries": args.retries,
+                    "wait": args.wait, "fresh_age_ms": args.fresh_age_ms,
+                    "dim_pass": "only for LEDs some camera saw a blob of at the detection level",
                     "threshold": args.threshold, "leds": [led_positions[0], led_positions[-1], len(led_positions)]
                     if led_positions else [],
                     "file_names": "led<NNNN>_bg = all off; led<NNNN>_L<level>_a<attempt>s<sample> = detection "

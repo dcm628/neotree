@@ -306,14 +306,80 @@ def drain_until_live_parallel(caps, max_duration_s=1.0, live_threshold_s=0.030, 
     return live
 
 
+_fresh_grabbed = set()   # id(cap): wait_fresh grabbed a fresh frame not yet retrieved
+
+
+def now_ms():
+    """The clock V4L2 stamps frames with (CLOCK_MONOTONIC), in ms - the same
+    clock cv2.CAP_PROP_POS_MSEC reports on the Pi (measured 2026-12-06: a
+    frame is read 30-48 ms after its stamp)."""
+    return time.monotonic() * 1000.0
+
+
+def _wait_one_fresh(cap, t_cmd_ms, min_age_ms, max_duration_s):
+    deadline = time.monotonic() + max_duration_s
+    while time.monotonic() < deadline:
+        t0 = now_ms()
+        if not cap.grab():
+            continue
+        ts = cap.get(cv2.CAP_PROP_POS_MSEC)
+        now = now_ms()
+        # Old stamps on buffered frames are normal; a stamp in the future, or a
+        # frame we just waited for (live) carrying an old stamp, means the
+        # stamps aren't on this clock - the caller falls back.
+        if ts > now + 5 or (now - t0 >= 30 and ts < now - 1000):
+            return None
+        if ts >= t_cmd_ms + min_age_ms:
+            _fresh_grabbed.add(id(cap))
+            return True
+    return False
+
+
+def wait_fresh(caps, t_cmd_ms, min_age_ms=130.0, max_duration_s=1.0):
+    """
+    Waits (per camera, in parallel) for the first frame STAMPED at least
+    min_age_ms after the LED command was sent at t_cmd_ms, and leaves it
+    grabbed so the next capture_frame() returns it.
+
+    Measured on the rig (2026-12-06, 10 fps, 62 ms exposure, ~260 frames
+    around on/off changes): frames stamped before the command are fully the
+    old state; fully the new state from ~55 ms (C920s) and ~98 ms (the
+    C920e) after it. 130 ms keeps a 30 ms margin over the slowest camera.
+    This replaces guessing freshness from read latency (drain_until_live),
+    and waits ~1 frame less per LED state.
+
+    Returns {id(cap): True/False}; if a camera's stamps aren't on the
+    monotonic clock, falls back to drain_until_live_parallel for all.
+    """
+    global _drain_pool
+    if _drain_pool is None:
+        from concurrent.futures import ThreadPoolExecutor
+        _drain_pool = ThreadPoolExecutor(max_workers=8)
+    futures = [_drain_pool.submit(_wait_one_fresh, cap, t_cmd_ms, min_age_ms, max_duration_s) for cap in caps]
+    results = [f.result() for f in futures]
+    if any(r is None for r in results):
+        for cap in caps:
+            _fresh_grabbed.discard(id(cap))
+        print("WARNING: camera frame stamps aren't on the monotonic clock - using drain_until_live")
+        remaining = max(0.0, (t_cmd_ms + 30 - now_ms()) / 1000.0)
+        time.sleep(remaining)
+        return drain_until_live_parallel(caps, max_duration_s=max_duration_s)
+    return {id(cap): bool(r) for cap, r in zip(caps, results)}
+
+
 def capture_frame(cap):
     """
-    Capture a single frame from the webcam.
+    Capture a single frame from the webcam. If wait_fresh() just grabbed a
+    fresh frame for this camera, returns that one.
 
     :param cap: The video capture object.
     :return: The captured frame as a numpy array or None if there's an error.
     """
-    ret, frame = cap.read()
+    if id(cap) in _fresh_grabbed:
+        _fresh_grabbed.discard(id(cap))
+        ret, frame = cap.retrieve()
+    else:
+        ret, frame = cap.read()
 
     if not ret:
         print("Error: Failed to capture image.")

@@ -45,7 +45,7 @@ def views_for(session, manifest, serial, detector, board, new_only=True):
     for p in manifest["poses"]:
         if serial not in (p["new"] if new_only else p["saved"]):
             continue
-        name = f"pose{p['pose']:03d}_{serial}.jpg"
+        name = f"pose{p['pose']:03d}_{serial}{manifest.get('image_ext', '.jpg')}"
         img = cv2.imread(os.path.join(session, name))
         if img is None:
             continue

@@ -56,8 +56,8 @@ def check_pylon(session, manifest, pylon, calib_dir):
     for p in manifest["poses"]:
         if bottom not in p["saved"] or top not in p["saved"]:
             continue
-        db = detect(f"pose{p['pose']:03d}_{bottom}.jpg")
-        dt = detect(f"pose{p['pose']:03d}_{top}.jpg")
+        db = detect(f"pose{p['pose']:03d}_{bottom}{manifest.get('image_ext', '.jpg')}")
+        dt = detect(f"pose{p['pose']:03d}_{top}{manifest.get('image_ext', '.jpg')}")
         common = sorted(set(db) & set(dt))
         if len(common) < 15:
             continue

@@ -173,31 +173,46 @@ because the tree gets decorated (and its LEDs move) after a session:
 - **No separate R/G/B passes:** the saved frames are colour, so per-channel
   centroids can be computed from them; the dies are ~1 mm apart, and three
   more passes would roughly double the session.
-- **Faster waiting:** each camera waits for its fresh frame on its own thread
-  (`--parallel-drain`, default): ~0.22 s per LED state instead of ~0.55 s.
-  Measured: the first frame after a change is partly old, the second
-  (~100-180 ms) is new; the capture is always the third or later.
+- **Waiting for fresh frames by timestamp** (`--wait timestamp`, default):
+  each camera's first frame stamped 130 ms or more after the LED command.
+  Measured on the rig (10 fps, 62 ms exposure): frames are fully the new
+  state from ~55 ms (C920s) and ~98 ms (the C920e) after the command. Falls
+  back to the read-latency drain if the stamps aren't on the Pi's clock.
+- **The dim pass only for LEDs some camera saw** at full level.
+- **10 fps stays:** at 15 fps three of the cameras halve their exposure
+  (624 -> 312), which would cost signal.
 - **White balance locked** at 4000 K (it was still automatic and drifted for
   most of a second after a big lighting change).
-- About **1.3-1.5 s per LED**: ~25 min for all 1000, ~12 min for 500-999.
-  Images: a few GB per sweep in the dark (progress lines show the projection;
-  saving stops with a warning below 3 GB free). Copy them off the Pi after.
+- Measured 0.6 s per LED that no camera sees; about 0.9-1.1 s per seen LED
+  (estimated - the full-level averaging frames and the dim pass). About
+  14-17 min for all 1000, 7-9 min for 500-999. Images: a few GB per sweep in
+  the dark (progress lines show the projection; saving stops with a warning
+  below 3 GB free). Copy them off the Pi after.
 - A pre-flight check over WiFi: lights on, scene = Colors only, no timers or
   events enabled.
 
 ### Before the tree is decorated
 
-Only the LED sweeps need the undecorated tree. The board work doesn't, as
-long as the cameras aren't touched:
-1. **Phase 2 first** (2.3 m, cameras ~0.65/1.25 m, `--focus 30`, the far
-   focus already used), 3 sweeps of all 1000 LEDs, `--setup phase2`.
-2. **Then phase 1** (1.1 m, `board_check.py focus` for F), 3 sweeps of
-   `--start-led 500 --count 500` (phase 1's cameras also see the middle),
-   `--setup phase1`.
-3. **Decorating can start.** Then, with the phase-1 rig untouched: the board
-   capture for phase-1 stereo and intrinsics at F, the board flat on the
-   floor in one station's view (the up direction), and intrinsics at focus
-   30 (any time).
+The cameras are re-aimed at every station pair, so each pair gets its own
+setup name and its own board capture (lights on, ~3-4 min), then its sweep
+(lights off). The board frames are kept as PNG from all four cameras at every
+pose. Only the sweeps need the undecorated tree; intrinsics (a full board
+session per focus) can be done any time after, since they don't depend on
+where the cameras point.
+
+For each station pair, e.g. phase 2 at S1+S4:
+```
+python3 capture_calibration_images.py --out-dir calib_images/p2_S1S4 --focus 30 --setup p2_S1S4 --target 10 --quick
+python3 capture_sweep.py --pylon-a-top 0 --pylon-a-bottom 2 --pylon-b-top 4 --pylon-b-bottom 6     --focus 30 --setup p2_S1S4 --station-a S1 --station-b S4
+```
+- **Phase 2** (2.3 m, cameras ~0.65/1.25 m, focus 30): S1S4, S2S5, S3S6,
+  all 1000 LEDs.
+- **Phase 1** (1.1 m, cameras ~1.30/1.90 m; focus F from
+  `board_check.py focus --distance-mm 1100`): the same with `--focus F`,
+  setups `p1_S1S4` etc., and `--start-led 500 --count 500`.
+- Hold the board where both cameras of a pylon see it, for each pylon.
+- Afterwards: intrinsics at focus 30 and F, then `calibrate_stereo.py
+  --session calib_images/<setup>` for each setup, then `map_phases.py`.
 - Ornaments weigh branches down, so LEDs near the tips may move. A short
   re-sweep afterwards from a couple of stations would show by how much.
 

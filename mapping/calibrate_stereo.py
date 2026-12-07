@@ -75,8 +75,8 @@ def calibrate_pylon(session, manifest, pylon, calib_dir, min_common):
     for p in manifest["poses"]:
         if bottom not in p["saved"] or top not in p["saved"]:
             continue
-        d1 = detections(session, f"pose{p['pose']:03d}_{bottom}.jpg", detector)
-        d2 = detections(session, f"pose{p['pose']:03d}_{top}.jpg", detector)
+        d1 = detections(session, f"pose{p['pose']:03d}_{bottom}{manifest.get('image_ext', '.jpg')}", detector)
+        d2 = detections(session, f"pose{p['pose']:03d}_{top}{manifest.get('image_ext', '.jpg')}", detector)
         common = sorted(set(d1) & set(d2))
         if len(common) < min_common:
             continue
