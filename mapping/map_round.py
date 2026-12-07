@@ -162,6 +162,78 @@ def cmd_calib(args):
                        "num_poses": len(obj), "provisional": True}, f, indent=2)
 
 
+# ---------------------------------------------------------------- board views in the fit
+def rig_serials(name):
+    """(setup, bottom serial, top serial, focus) from a map_phases rig name 'setup:pylon:bottom/top@focus'."""
+    setup, _pylon, rest = name.split(":", 2)
+    cams, focus = rest.split("@")
+    bottom, top = cams.split("/")
+    return setup, bottom, top, focus
+
+
+def board_views(rigs, pattern):
+    """Every board pose's corners, per camera, for the rigs of these sweeps (same setup, by serial)."""
+    board, detector = calib.make_board(), calib.make_detector()
+    board_3d = board.getChessboardCorners() * 1000.0
+    by_setup = defaultdict(list)
+    for name in rigs:
+        setup, bottom, top, _f = rig_serials(name)
+        by_setup[setup].append((name, bottom, top))
+    out, poses = [], 0
+    for d in board_dirs(pattern):
+        m = json.load(open(os.path.join(d, "manifest.json")))
+        mine = by_setup.get(m.get("setup"), [])
+        if not mine:
+            continue
+        ext = m.get("image_ext", ".jpg")
+        for p in m["poses"]:
+            dets = {s: averaged_detection(d, p["pose"], s, ext, detector) for s in p["saved"]}
+            for name, bottom, top in mine:
+                views = [(0 if s == bottom else 1, det) for s, det in dets.items()
+                         if s in (bottom, top) and len(det) >= calib.MIN_CORNERS_FOR_CAPTURE]
+                for cam, det in views:
+                    ids = sorted(det)
+                    out.append(bundle.BoardView(name, f"{os.path.basename(d)}/{p['pose']}", cam,
+                                                np.array([board_3d[i] for i in ids], dtype=np.float64),
+                                                np.array([det[i] for i in ids], dtype=np.float64)))
+                poses += bool(views)
+    return out, poses
+
+
+def shared_intrinsics(rigs):
+    """The same physical camera at the same focus: one set of intrinsics across setups."""
+    share = {}
+    for name in rigs:
+        _setup, bottom, top, focus = rig_serials(name)
+        share[(name, 0)], share[(name, 1)] = f"{bottom}@{focus}", f"{top}@{focus}"
+    return share
+
+
+def scale_report(b, res, rigs, pts, standoff):
+    """What sets the size: each rig's baseline and the cameras' focal lengths, fitted vs board-only."""
+    print("scale:")
+    for n in sorted(rigs):
+        T0 = np.linalg.norm(rigs[n].T_rel)
+        T1 = np.linalg.norm(rigs[n].T_rel + (res.rig_T_delta or {}).get(n, 0))
+        setup, bottom, top, _f = rig_serials(n)
+        print(f"  {setup} {n.split(':')[1]}: baseline {T1:.1f} mm (board-only {T0:.1f}, {T1 / T0 - 1:+.2%})")
+    seen = set()
+    for k, v in res.intrinsics.items():
+        sid = rig_serials(k[0])[1 + k[1]]
+        if b.int_ids != b.cam_keys and sid in seen:
+            continue
+        seen.add(sid)
+        base = b.base_intr[b.cam_keys.index(k)]
+        print(f"  camera {sid}: f {v[0]:.1f} (board-only {base[0]:.1f}, {v[0] / base[0] - 1:+.2%})")
+    z = np.array([p[2] for p in pts.values()])
+    steps = [np.linalg.norm(pts[l] - pts[l + 1]) for l in pts if l + 1 in pts and (l + 1) % 100]
+    steps = np.array(steps)
+    print(f"  stations {standoff:.0f} mm from the trunk; LEDs {z.min():.0f}-{z.max():.0f} mm high; "
+          f"neighbours along a strand median {np.median(steps):.0f} mm (75% {np.percentile(steps, 75):.0f}, "
+          f"90% {np.percentile(steps, 90):.0f}, 95% {np.percentile(steps, 95):.0f}); {np.mean(steps > 100):.0%} over "
+          f"100 mm, {np.mean(steps > 110):.0%} over 110, {np.mean(steps > 120):.0%} over 120")
+
+
 # ---------------------------------------------------------------- solve
 def tree_frame(b, res, labels):
     """World (first station's bottom camera) -> tree frame: rotation, origin."""
@@ -362,11 +434,19 @@ def cmd_solve(args):
     for k, v in rigs.items():
         T = v.T_rel
         print(f"  rig {k}: baseline {np.linalg.norm(T):.0f} mm")
+    opts = dict(refine_rigs=True, rig_prior_mrad=args.rig_prior_mrad, refine_intrinsics=True,
+                focal_prior=args.focal_prior, centre_prior_px=args.centre_prior_px, k_prior=(0.1, 0.2))
+    if args.boards:
+        views, poses = board_views(rigs, args.boards)
+        print(f"  + board: {poses} poses, {len(views)} camera views, {sum(len(v.uv) for v in views)} corners "
+              f"(weighted as {args.board_sigma_px} px)")
+        opts.update(boards=views, board_sigma_px=args.board_sigma_px, refine_baseline=True,
+                    baseline_prior_mm=args.baseline_prior_mm)
+    if args.share_intrinsics:
+        opts.update(share_intrinsics=shared_intrinsics(rigs))
     if args.redetect:
         live = bundle.Observations(obs.station[:n_live], obs.cam[:n_live], obs.led[:n_live], obs.uv[:n_live])
-        b0 = bundle.Bundle(rigs, station_rigs, live, refine_rigs=True, rig_prior_mrad=args.rig_prior_mrad,
-                           refine_intrinsics=True, focal_prior=args.focal_prior, centre_prior_px=args.centre_prior_px,
-                           k_prior=(0.1, 0.2), wiring=bundle.wiring_limits(set(live.led.tolist())))
+        b0 = bundle.Bundle(rigs, station_rigs, live, wiring=bundle.wiring_limits(set(live.led.tolist())), **opts)
         b0.solve()
         ok = consensus(b0, obs)
         print(f"  consensus with the live fit's cameras: live {ok[:n_live].sum()}/{n_live}, "
@@ -375,14 +455,14 @@ def cmd_solve(args):
         order = np.r_[np.nonzero(ok[:len(ok)])[0]]
         obs = bundle.Observations(obs.station[order], obs.cam[order], obs.led[order], obs.uv[order])
     wiring = bundle.wiring_limits(set(obs.led.tolist()))
-    b = bundle.Bundle(rigs, station_rigs, obs, refine_rigs=True, rig_prior_mrad=args.rig_prior_mrad,
-                      refine_intrinsics=True, focal_prior=args.focal_prior, centre_prior_px=args.centre_prior_px,
-                      k_prior=(0.1, 0.2), wiring=wiring)
+    b = bundle.Bundle(rigs, station_rigs, obs, wiring=wiring, **opts)
     t0 = time.time()
     res = b.solve()
     sig = {l: float(np.sqrt(np.trace(res.cov[l]))) if np.all(np.isfinite(res.cov[l])) else 1e6 for l in res.points}
     nst = np.array([res.n_stations[l] for l in res.points])
     fin = np.array([s for s in sig.values() if s < 1e5])
+    if res.board_rms_px is not None:
+        print(f"  board corners fit within RMS {res.board_rms_px:.2f} px")
     print(f"solved in {time.time() - t0:.0f}s: {len(res.points)} LEDs, RMS {res.rms_px:.2f}px, "
           f"{res.dropped} sightings rejected; stations per LED 1:{(nst == 1).sum()} 2:{(nst == 2).sum()} "
           f"3+:{(nst >= 3).sum()}; sigma median {np.median(fin):.1f} mm, 90% {np.percentile(fin, 90):.1f} mm")
@@ -414,6 +494,9 @@ def cmd_solve(args):
     for a, bb in LINES:
         n = sum(1 for l in good if a <= l < bb)
         print(f"  output {a}-{bb - 1}: {n}/{bb - a} measured")
+    scale_report(b, res, rigs, good, standoff)
+    if args.no_write:
+        return
     allp, filled = fill_gaps(good, args.max_gap)
     print(f"filled {len(filled)} LEDs in gaps of up to {args.max_gap} along the wiring; "
           f"{1000 - len(allp)} left unmapped")
@@ -428,7 +511,8 @@ def cmd_solve(args):
                             f"{sig[l]:.1f}" if l in good else "", res.n_stations.get(l, 0) if l in good else "",
                             "measured" if l in good else "filled"])
     note = (f"Sweeps {args.sweeps} (2026-12-06 phase 2, 6 stations at {standoff:.0f} mm), bundle-adjusted with "
-            f"provisional board calibrations ({args.calib_dir}).")
+            f"provisional board calibrations ({args.calib_dir})"
+            + (f", the board views ({args.boards}) in the fit." if args.boards else "."))
     write_header(args.header, allp, set(good), filled, note)
     print(f"wrote {args.csv} and {args.header}")
     with conn:
@@ -457,6 +541,14 @@ def main():
     s.add_argument("--max-radius", type=float, default=900.0)
     s.add_argument("--max-gap", type=int, default=6)
     s.add_argument("--redetect", default=None, help="also use redetect.py's sightings of this method, e.g. relaxed_p20")
+    s.add_argument("--boards", default=None, metavar="PATTERN",
+                   help="put these board placements' corners (calib_images/PATTERN, e.g. 'p2_*') in the fit: "
+                        "they set focal lengths, stereo angles and baselines (refined) in the board's millimetres")
+    s.add_argument("--board-sigma-px", type=float, default=0.5)
+    s.add_argument("--baseline-prior-mm", type=float, default=40.0)
+    s.add_argument("--share-intrinsics", action="store_true",
+                   help="one set of intrinsics per physical camera (serial + focus) across setups")
+    s.add_argument("--no-write", action="store_true", help="report only: no CSV, header or DB row")
     s.add_argument("--csv", default=os.path.join(HERE, "positions_round1.csv"))
     s.add_argument("--header", default=os.path.join(HERE, "generated_pos_config_round1.hpp"))
     args = p.parse_args()

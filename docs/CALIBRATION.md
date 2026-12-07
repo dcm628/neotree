@@ -259,6 +259,51 @@ Notes:
   100 mm wiring limit. The scale is the board's (pylon baselines 575-579 mm).
   Check with a tape measure.
 
+### Scale from the board views in the fit (2026-12-07)
+
+Round 1-2's size came from a board-only calibration done separately (focal
+lengths from 6-8 views per camera, then each setup's stereo with those held
+fixed), followed by an LED fit allowed to move focal lengths 3% and stereo
+angles 10 mrad. That LED fit pulled every focal length down 1-6% from the
+board's values, and gave the same camera three different focal lengths in
+the three setups. `map_round.py solve --boards 'p2_*' --share-intrinsics` puts
+the board corners into the joint fit instead (`bundle.BoardView`): every
+board pose becomes six unknowns, and each setup's focal lengths, stereo angle
+and baseline (now refined) must fit the board's printed millimetres and the
+LEDs together. Each physical camera keeps one set of intrinsics across
+setups (focus 30 throughout).
+
+Synthetic check (`test_board_scale_synthetic.py`, the real layout, the
+starting calibration given -3% focal and +2% baseline): without the boards
+the map came out +1.8% too large, 4.9 mm median shape error; with them,
++0.03% and 0.8 mm.
+
+On sweeps 21-23 (all with `--redetect relaxed_p20`):
+
+| Fit | Board corners | LED RMS | Stand-off | Top LED | Radius median | Neighbours median / 90% | Over 100 mm |
+|---|---|---|---|---|---|---|---|
+| Round 2 (no board) | 9.3 px | 1.21 px | 1828 mm | 1737 mm | 223 mm | 87 / 117 mm | 33% |
+| Board, 0.5 px weight | 0.18 px | 1.18 px | 2004 mm | 1793 mm | 253 mm | 97 mm | 47% |
+| Board, intrinsics held near board-only | 0.18 px | 1.18 px | 2002 mm | 1797 mm | 254 mm | 97 mm | 47% |
+| Board, 0.15 px weight | 0.16 px | 1.18 px | 2013 mm | 1808 mm | 256 mm | 98 / 131 mm | 48% |
+
+- Round 2 puts the board corners 9 px off, so it contradicts the board. Every
+  fit that includes the board agrees within 0.5%, however the board is weighted.
+- The board-anchored map is ~10% larger horizontally and ~6% vertically
+  (above the bottom cameras). Baselines come out 580-585 mm (board-only:
+  575-579), focal lengths 0.4-2.8% above board-only.
+- Still open: it breaks the 100 mm wiring limit more often (48% of
+  neighbours vs 33%; 22% over 120 mm vs 8%). Either there's more than 100 mm
+  of wire between LEDs, or the scale is still off. The board alone can't
+  settle this: there are only 2 poses per setup (one straight, one tilted),
+  so even weighted tightly, each stereo angle still moves 8-9 mrad.
+- The 2.3 m stand-off agrees with neither fit.
+- What settles it:
+  - a tape measure: the stand-off at the current S5/S6 pylons, the top LED's
+    height and the bottom cameras' heights, and the wire between two LEDs;
+  - for the board to decide it on its own: an intrinsics session per camera
+    at focus 30 (30+ views), then 2 poses per setup pin the stereo to ~1 mrad.
+
 ### Session day — phase 1
 
 1. **Aim the rig for phase 1.** Pylons with cameras at about 1.30 m and

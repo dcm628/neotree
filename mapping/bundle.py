@@ -25,6 +25,14 @@ board calibration by priors. At 2.3 m, the board's typical 0.2% focal and
 1.5 px centre errors alone cost 3-4 mm; with hundreds of LEDs seen from
 several stations, those few numbers per camera are well determined.
 
+Board views (boards=): the calibration board's corners, seen by a rig's
+cameras, as observations of known geometry - each board pose six more
+unknowns. They tie each rig's focal lengths, stereo angle and (with
+refine_baseline) baseline to the board's printed millimetres inside the
+same fit as the LEDs, instead of holding them near a separate board-only
+calibration with priors. share_intrinsics gives cameras that are the same
+physical camera at the same focus one set of intrinsics across rigs.
+
 Phase 2 (anchored): anchors are LEDs with known positions and uncertainty
 (from phase 1); they become soft priors, define the frame (no station is
 held fixed), and each station starts from a perspective-n-point solve of
@@ -67,6 +75,16 @@ class Observations:
 
 
 @dataclass
+class BoardView:
+    """One camera's view of the board in one pose: corners in the board's frame (mm) and their pixels."""
+    rig: str
+    pose: str                  # same pose key for the rig's two cameras = one board placement
+    cam: int                   # 0 bottom, 1 top
+    obj: np.ndarray            # (n, 3) mm
+    uv: np.ndarray             # (n, 2) pixels
+
+
+@dataclass
 class Result:
     points: dict                         # led -> (3,) world mm
     cov: dict                            # led -> (3, 3) mm^2
@@ -81,6 +99,8 @@ class Result:
     intrinsics: dict = field(default=None)          # (rig, cam) -> fx fy cx cy k1 k2 p1 p2 k3, as refined
     ray_angle_deg: dict = field(default=None)       # led -> widest angle between the rays that saw it
     worst_px: dict = field(default=None)            # led -> its largest remaining reprojection error
+    rig_T_delta: dict = field(default=None)         # rig name -> change to T_rel (mm), with refine_baseline
+    board_rms_px: float = None                      # board corners' reprojection RMS, with boards
 
 
 def _rot(r):
@@ -122,11 +142,18 @@ def _robust_kabsch(P, Q, inlier_mm=25.0, rounds=6):
 class Bundle:
     def __init__(self, rigs, station_rigs, obs, refine_rigs=True, rig_prior_mrad=3.0,
                  anchors=None, wiring=None, wiring_sigma_mm=5.0, refine_intrinsics=False,
-                 focal_prior=0.004, centre_prior_px=3.0, k_prior=(0.02, 0.05)):
+                 focal_prior=0.004, centre_prior_px=3.0, k_prior=(0.02, 0.05),
+                 boards=None, board_sigma_px=0.5, refine_baseline=False, baseline_prior_mm=20.0,
+                 share_intrinsics=None):
         """
         rigs: {name: Rig}; station_rigs: list of rig names, one per station;
         obs: Observations; anchors: {led: ((3,) mm, sigma_mm)} or None;
         wiring: [(led_i, led_j, max_mm)] or None.
+        boards: [BoardView] or None (board_sigma_px weights them against the LEDs' 1 px).
+        refine_baseline: also refine each rig's T_rel (only meaningful with boards
+        or anchors - otherwise nothing fixes the scale), held by baseline_prior_mm.
+        share_intrinsics: {(rig, cam): camera id} - keys with the same id share
+        one set of intrinsics (the same physical camera at the same focus).
         """
         self.rigs = rigs
         self.rig_names = sorted(rigs)
@@ -143,6 +170,14 @@ class Bundle:
         self.int_sigma = np.array([0.0, 0.0, centre_prior_px, centre_prior_px, k_prior[0], k_prior[1]])
         self.focal_prior = focal_prior
         self.cam_keys = [(n, c) for n in self.rig_names for c in (0, 1)]
+        ids = [(share_intrinsics or {}).get(k, k) for k in self.cam_keys]
+        self.int_ids = list(dict.fromkeys(ids))
+        self.int_slot = np.array([self.int_ids.index(i) for i in ids])   # cam key -> intrinsics slot
+        self.boards = list(boards or [])
+        self.board_sigma = board_sigma_px
+        self.refine_baseline = refine_baseline and refine_rigs
+        self.baseline_prior = baseline_prior_mm
+        self._tdeltas = {n: np.zeros(3) for n in self.rig_names}
         self.cam_of_station = np.array([[self.cam_keys.index((self.station_rigs[s], c)) for c in (0, 1)]
                                         for s in range(self.n_st)])
         self.base_intr = []
@@ -180,8 +215,12 @@ class Bundle:
     def _layout(self):
         self.pose_stations = [s for s in range(self.n_st) if s != self.fixed_station]
         self.n_pose = 6 * len(self.pose_stations)
-        self.n_rig = 3 * len(self.rig_names) if self.refine_rigs else 0
-        self.n_int = 6 * len(self.cam_keys) if self.refine_intrinsics else 0
+        self.rig_w = (6 if self.refine_baseline else 3) if self.refine_rigs else 0
+        self.n_rig = self.rig_w * len(self.rig_names)
+        self.n_int = 6 * len(self.int_ids) if self.refine_intrinsics else 0
+        self.board_poses = list(dict.fromkeys((v.rig, v.pose) for v in self.boards))
+        self.n_board = 6 * len(self.board_poses)
+        self.pt0 = self.n_pose + self.n_rig + self.n_int + self.n_board
         self.n_pts = 3 * len(self.leds)
 
     def _unpack(self, x):
@@ -192,32 +231,57 @@ class Bundle:
             t[s] = x[6 * k + 3:6 * k + 6]
         if self.fixed_station is not None:
             R[self.fixed_station], t[self.fixed_station] = self._fixed_R, self._fixed_t
-        deltas = {}
+        deltas, tdeltas = {}, {}
         for k, name in enumerate(self.rig_names):
-            deltas[name] = x[self.n_pose + 3 * k:self.n_pose + 3 * k + 3] if self.refine_rigs else np.zeros(3)
-        X = x[self.n_pose + self.n_rig + self.n_int:].reshape(-1, 3)
+            c0 = self.n_pose + self.rig_w * k
+            deltas[name] = x[c0:c0 + 3] if self.refine_rigs else np.zeros(3)
+            tdeltas[name] = x[c0 + 3:c0 + 6] if self.refine_baseline else np.zeros(3)
+        # Read by _camera_transforms: the T_rel changes that go with these rotations.
+        self._tdeltas = tdeltas
+        X = x[self.pt0:].reshape(-1, 3)
         return R, t, deltas, X
 
     def _intrinsics(self, x):
         """Per camera key: fx fy cx cy k1 k2 p1 p2 k3, with any refinement applied."""
         intr = self.base_intr.copy()
         if self.refine_intrinsics:
-            d = x[self.n_pose + self.n_rig:self.n_pose + self.n_rig + self.n_int].reshape(-1, 6)
+            d = x[self.n_pose + self.n_rig:self.n_pose + self.n_rig + self.n_int].reshape(-1, 6)[self.int_slot]
             intr[:, 0] *= 1 + d[:, 0]
             intr[:, 1] *= 1 + d[:, 1]
             intr[:, 2:6] += d[:, 2:6]
         return intr
 
-    def _camera_transforms(self, R, t, deltas):
-        """Per (station, cam): rotation and translation world -> camera."""
+    def _rig_rel(self, name, deltas, tdeltas=None):
+        """A rig's top-from-bottom rotation and translation, with any refinement applied."""
+        rig = self.rigs[name]
+        td = (tdeltas if tdeltas is not None else self._tdeltas)[name]
+        return _rot(deltas[name]) @ rig.R_rel, rig.T_rel + td
+
+    def _camera_transforms(self, R, t, deltas, tdeltas=None):
+        """Per (station, cam): rotation and translation world -> camera. T_rel changes
+        (refine_baseline) from tdeltas, else from the latest _unpack."""
         Rc = np.zeros((self.n_st * 2, 3, 3))
         tc = np.zeros((self.n_st * 2, 3))
         for s in range(self.n_st):
-            rig = self.rigs[self.station_rigs[s]]
-            Rrel = _rot(deltas[rig.name]) @ rig.R_rel
+            Rrel, Trel = self._rig_rel(self.station_rigs[s], deltas, tdeltas)
             Rc[2 * s], tc[2 * s] = R[s], t[s]
-            Rc[2 * s + 1], tc[2 * s + 1] = Rrel @ R[s], Rrel @ t[s] + rig.T_rel
+            Rc[2 * s + 1], tc[2 * s + 1] = Rrel @ R[s], Rrel @ t[s] + Trel
         return Rc, tc
+
+    def _board_residuals(self, x, deltas):
+        """Board corners: projected through their pose (in the rig's bottom camera
+        frame) and the rig, minus the measured pixels, over board_sigma."""
+        b0 = self.n_pose + self.n_rig + self.n_int
+        bp = x[b0:b0 + self.n_board].reshape(-1, 6)
+        intr = self._intrinsics(x)
+        out = []
+        for v, k, ck in zip(self.boards, self.board_pose_of, self.board_cam_key):
+            Pb = (_rot(bp[k, :3]) @ v.obj.T).T + bp[k, 3:]
+            if v.cam == 1:
+                Rrel, Trel = self._rig_rel(v.rig, deltas)
+                Pb = (Rrel @ Pb.T).T + Trel
+            out.append(((_project(Pb, *intr[ck]) - v.uv) / self.board_sigma).ravel())
+        return np.concatenate(out) if out else np.zeros(0)
 
     def _residuals(self, x, mask):
         R, t, deltas, X = self._unpack(x)
@@ -230,6 +294,8 @@ class Bundle:
         res = [(uv - o.uv[mask]).ravel()]
         if self.refine_rigs:
             res.append(np.concatenate([deltas[n] for n in self.rig_names]) / self.rig_prior)
+        if self.refine_baseline:
+            res.append(np.concatenate([self._tdeltas[n] for n in self.rig_names]) / self.baseline_prior)
         if self.refine_intrinsics:
             d = x[self.n_pose + self.n_rig:self.n_pose + self.n_rig + self.n_int].reshape(-1, 6)
             sig = np.tile(self.int_sigma, (len(d), 1))
@@ -241,17 +307,20 @@ class Bundle:
         if len(self.w_i):
             d = np.linalg.norm(X[self.w_i] - X[self.w_j], axis=1)
             res.append(np.maximum(d - self.w_max, 0.0) / self.wiring_sigma)
+        if self.boards:
+            res.append(self._board_residuals(x, deltas))
         return np.concatenate(res)
 
     def _sparsity(self, mask):
         o = self.obs
         idx = np.nonzero(mask)[0]
-        n_res = (2 * len(idx) + self.n_rig + self.n_int + 3 * len(self.anchor_items) + len(self.w_i))
-        J = lil_matrix((n_res, self.n_pose + self.n_rig + self.n_int + self.n_pts), dtype=np.int8)
+        n_board_res = 2 * sum(len(v.uv) for v in self.boards)
+        n_res = (2 * len(idx) + self.n_rig + self.n_int + 3 * len(self.anchor_items) + len(self.w_i) + n_board_res)
+        J = lil_matrix((n_res, self.pt0 + self.n_pts), dtype=np.int8)
         pose_col = {s: 6 * k for k, s in enumerate(self.pose_stations)}
-        rig_col = {n: self.n_pose + 3 * k for k, n in enumerate(self.rig_names)}
+        rig_col = {n: self.n_pose + self.rig_w * k for k, n in enumerate(self.rig_names)}
         int_col = self.n_pose + self.n_rig
-        base = self.n_pose + self.n_rig + self.n_int
+        base = self.pt0
         for r, i in enumerate(idx):
             rows = (2 * r, 2 * r + 1)
             s = o.station[i]
@@ -260,9 +329,9 @@ class Bundle:
                 cols += range(pose_col[s], pose_col[s] + 6)
             if self.refine_rigs and o.cam[i] == 1:
                 c0 = rig_col[self.station_rigs[s]]
-                cols += range(c0, c0 + 3)
+                cols += range(c0, c0 + self.rig_w)
             if self.refine_intrinsics:
-                c0 = int_col + 6 * self.obs_cam[i]
+                c0 = int_col + 6 * self.int_slot[self.obs_cam[i]]
                 cols += range(c0, c0 + 6)
             p0 = base + 3 * self.obs_pt[i]
             cols += range(p0, p0 + 3)
@@ -270,9 +339,16 @@ class Bundle:
                 J[row, cols] = 1
         row = 2 * len(idx)
         if self.refine_rigs:
-            for k in range(self.n_rig):
-                J[row + k, self.n_pose + k] = 1
-            row += self.n_rig
+            # Rotation priors, then (refine_baseline) T_rel priors - same order as _residuals.
+            for k, n in enumerate(self.rig_names):
+                for j in range(3):
+                    J[row + 3 * k + j, rig_col[n] + j] = 1
+            row += 3 * len(self.rig_names)
+            if self.refine_baseline:
+                for k, n in enumerate(self.rig_names):
+                    for j in range(3):
+                        J[row + 3 * k + j, rig_col[n] + 3 + j] = 1
+                row += 3 * len(self.rig_names)
         for k in range(self.n_int):
             J[row + k, int_col + k] = 1
         row += self.n_int
@@ -285,6 +361,18 @@ class Bundle:
             J[row, base + 3 * a:base + 3 * a + 3] = 1
             J[row, base + 3 * b:base + 3 * b + 3] = 1
             row += 1
+        b0 = self.n_pose + self.n_rig + self.n_int
+        for v, k, ck in zip(self.boards, self.board_pose_of, self.board_cam_key):
+            cols = list(range(b0 + 6 * k, b0 + 6 * k + 6))
+            if self.refine_intrinsics:
+                c0 = int_col + 6 * self.int_slot[ck]
+                cols += range(c0, c0 + 6)
+            if self.refine_rigs and v.cam == 1:
+                cols += range(rig_col[v.rig], rig_col[v.rig] + self.rig_w)
+            n = 2 * len(v.uv)
+            for r in range(row, row + n):
+                J[r, cols] = 1
+            row += n
         return J
 
     # ---- the starting point ----
@@ -391,6 +479,29 @@ class Bundle:
                 X[self.led_index[l]] = self.anchors[l][0]
         return R, t, X
 
+    def _initial_boards(self):
+        """Each board pose in its rig's bottom camera frame, from a PnP solve of one camera's view."""
+        out = np.zeros((len(self.board_poses), 6))
+        done = set()
+        for v in sorted(self.boards, key=lambda v: (v.cam, -len(v.uv))):   # bottom camera's view first
+            k = self.board_poses.index((v.rig, v.pose))
+            if k in done:
+                continue
+            ck = self.cam_keys.index((v.rig, v.cam))
+            fx, fy, cx, cy, k1, k2, p1, p2, k3 = self.base_intr[ck]
+            K = np.array([[fx, 0, cx], [0, fy, cy], [0, 0, 1.0]])
+            ok, rvec, tvec = cv2.solvePnP(v.obj.astype(np.float64), v.uv.astype(np.float64), K,
+                                          np.array([k1, k2, p1, p2, k3]))
+            if not ok:
+                continue
+            Rb, tb = _rot(rvec), tvec.ravel()
+            if v.cam == 1:   # top camera's view -> the bottom camera's frame
+                rig = self.rigs[v.rig]
+                Rb, tb = rig.R_rel.T @ Rb, rig.R_rel.T @ (tb - rig.T_rel)
+            out[k] = np.concatenate([cv2.Rodrigues(Rb)[0].ravel(), tb])
+            done.add(k)
+        return out.ravel()
+
     # ---- solving ----
     def solve(self, outlier_px=3.0, verbose=0):
         self._layout()
@@ -406,9 +517,11 @@ class Bundle:
         self.w_j = np.array([b for _a, b, _L in w], dtype=np.int64)
         self.w_max = np.array([L for _a, _b, L in w], dtype=np.float64)
 
+        self.board_pose_of = [self.board_poses.index((v.rig, v.pose)) for v in self.boards]
+        self.board_cam_key = [self.cam_keys.index((v.rig, v.cam)) for v in self.boards]
         x = np.concatenate([np.concatenate([np.concatenate([cv2.Rodrigues(R0[s])[0].ravel(), t0[s]])
                                             for s in self.pose_stations]) if self.pose_stations else np.zeros(0),
-                            np.zeros(self.n_rig), np.zeros(self.n_int), X0.ravel()])
+                            np.zeros(self.n_rig), np.zeros(self.n_int), self._initial_boards(), X0.ravel()])
         mask = np.ones(len(self.obs.led), bool)
         # A drop in front of the solve: sightings that can't be right even roughly.
         for rnd in range(3):
@@ -458,10 +571,15 @@ class Bundle:
             n_obs[l] = len(m)
             n_st[l] = len(set(o.station[m].tolist()))
             cov[l] = sigma ** 2 * np.linalg.pinv(JtJ) if len(m) >= 2 or l in self.anchors else np.full((3, 3), np.inf)
+        board_rms = None
+        if self.boards:
+            br = self._board_residuals(x, deltas).reshape(-1, 2) * self.board_sigma
+            board_rms = float(np.sqrt(np.mean((br ** 2).sum(1))))
         return Result(points=points, cov=cov, n_obs=n_obs, n_stations=n_st, station_R=R, station_t=t,
                       rig_delta=deltas, rms_px=rms, dropped=int((~mask).sum()), residual_px=used,
                       intrinsics={k: intr[j] for j, k in enumerate(self.cam_keys)},
-                      ray_angle_deg=ray_angle, worst_px=worst)
+                      ray_angle_deg=ray_angle, worst_px=worst,
+                      rig_T_delta={n: np.array(v) for n, v in self._tdeltas.items()}, board_rms_px=board_rms)
 
 
 def choose_anchors(res, wiring, max_sigma_mm=3.0, min_angle_deg=25.0, max_px=1.5, slack_mm=10.0):
