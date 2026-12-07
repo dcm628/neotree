@@ -24,6 +24,8 @@ Usage (on the Pi, at its desktop, venv active, from mapping/):
     python3 mapping_session.py
     python3 mapping_session.py --start-at p1_S3S4          # resume
     python3 mapping_session.py --phases 1 --phase1-focus 60  # just phase 1
+    python3 mapping_session.py --targeted targets.json       # targeted placements:
+        # HUNT (hunt.py live target view), BOARD, SWEEP of targets + anchors only
 """
 import argparse
 import json
@@ -267,6 +269,26 @@ def station_pair(phase, a, b, focus, target, start_pylon="A", board_order="AB"):
         if not aim_preview(phase, a, b, focus):
             return False
 
+    capture_boards(setup, a, b, focus, target, board_order, boards, skip_a=start_pylon == "B")
+    out_dir = ", ".join(boards) or "none"
+
+    first, count = PHASES[phase]["leds"]
+    print(f"\n3. SWEEP - LEDs {first}-{first + count - 1}.")
+    ask("   Room lights OFF, everyone out of the cameras' view, then Enter: ")
+    code = run([sys.executable, "capture_sweep.py",
+                "--pylon-a-top", str(CAMS["A_top"]), "--pylon-a-bottom", str(CAMS["A_bottom"]),
+                "--pylon-b-top", str(CAMS["B_top"]), "--pylon-b-bottom", str(CAMS["B_bottom"]),
+                "--focus", str(focus), "--setup", setup, "--station-a", a, "--station-b", b,
+                "--start-led", str(first), "--count", str(count), "--no-repeat",
+                "--notes", f"{setup}: {ph['name']}, A at {a}, B at {b}, board in {out_dir}"])
+    if code != 0:
+        return ask(f"   The sweep exited with {code}. Continue with the next pair anyway? [y/N]: ").lower() == "y"
+    return True
+
+
+def capture_boards(setup, a, b, focus, target, board_order, boards, skip_a=False):
+    """Board placements per pylon, each held where BOTH of its cameras see it;
+    the folders that got a shared pose are appended to boards."""
     print("\n2. BOARD - room lights ON. Don't touch the cameras from here until the sweep is done.")
     print("   Two placements per pylon, held still where BOTH of its cameras see it: square-on, then tilted.")
     placements = [
@@ -275,7 +297,7 @@ def station_pair(phase, a, b, focus, target, start_pylon="A", board_order="AB"):
         "(or tipped back ~20 deg) - well under 45 deg",
     ]
     for pylon in board_order:
-        if start_pylon == "B" and pylon == "A":
+        if skip_a and pylon == "A":
             continue
         top, bottom = CAMS[f"{pylon}_top"], CAMS[f"{pylon}_bottom"]
         station = a if pylon == "A" else b
@@ -307,20 +329,54 @@ def station_pair(phase, a, b, focus, target, start_pylon="A", board_order="AB"):
             if k >= len(placements) and not ask(
                     f"   Another placement for pylon {pylon}? [y/N]: ").lower().startswith("y"):
                 break
-    out_dir = ", ".join(boards) or "none"
 
-    first, count = PHASES[phase]["leds"]
-    print(f"\n3. SWEEP - LEDs {first}-{first + count - 1}.")
-    ask("   Room lights OFF, everyone out of the cameras' view, then Enter: ")
-    code = run([sys.executable, "capture_sweep.py",
-                "--pylon-a-top", str(CAMS["A_top"]), "--pylon-a-bottom", str(CAMS["A_bottom"]),
-                "--pylon-b-top", str(CAMS["B_top"]), "--pylon-b-bottom", str(CAMS["B_bottom"]),
-                "--focus", str(focus), "--setup", setup, "--station-a", a, "--station-b", b,
-                "--start-led", str(first), "--count", str(count), "--no-repeat",
-                "--notes", f"{setup}: {ph['name']}, A at {a}, B at {b}, board in {out_dir}"])
-    if code != 0:
-        return ask(f"   The sweep exited with {code}. Continue with the next pair anyway? [y/N]: ").lower() == "y"
-    return True
+
+def targeted(targets_path, focus, target, board_order):
+    """Targeted placements (targets.py): for each, HUNT with the live target
+    view, the BOARD per pylon, then a SWEEP of only the targets + anchors."""
+    import hunt
+    spec = json.load(open(targets_path))
+    print("\n" + "=" * 72)
+    print(f"TARGETED PLACEMENTS - {len(spec['hunt'])} targets in the hunt view, the sweep lights "
+          f"{len(spec['sweep_leds'])} LEDs ({len(spec['targets'])} targets + {len(spec['anchors'])} anchors)")
+    print("  Ideas: a low pylon (bottom camera ~0.25 m, tilted up under the lowest branches) for the bottom;")
+    print("  the wall side through gaps in the branches. Keep the focus at", focus)
+    print("=" * 72)
+    n = 0
+    while True:
+        name = ask("\nName for this placement (e.g. T1), or q to finish: ")
+        if not name or name.lower() == "q":
+            break
+        name = re.sub(r"[^A-Za-z0-9]", "", name)
+        where_a = ask("  Where is pylon A (e.g. 'low, 1.3 m out, between S6 and S1')? ")
+        where_b = ask("  Where is pylon B? ")
+        setup = f"t_{name}"
+        a, b = f"{name}A", f"{name}B"
+        print(f"\n1. HUNT ({setup}) - room lights OFF. Move and aim the pylons with the live view: each "
+              f"label is a target; the panel says which this placement fixes. m = steady view, space = keep.")
+        ids = [CAMS["A_top"], CAMS["A_bottom"], CAMS["B_top"], CAMS["B_bottom"]]
+        kept = hunt.run_hunt(ids, ["A top", "A bottom", "B top", "B bottom"], targets_path,
+                             poll=CONTROL.poll if CONTROL else None, focus=focus,
+                             log_dir=os.path.join(HERE, "hunt_logs", setup))
+        if not kept:
+            if ask("   Hunt stopped. [s]kip this placement or [q]uit? [s]: ", "s").lower().startswith("q"):
+                break
+            continue
+        boards = []
+        capture_boards(setup, a, b, focus, target, board_order, boards)
+        print(f"\n3. SWEEP - {len(spec['sweep_leds'])} LEDs from {targets_path}.")
+        ask("   Room lights OFF, everyone out of the cameras' view, then Enter: ")
+        code = run([sys.executable, "capture_sweep.py",
+                    "--pylon-a-top", str(CAMS["A_top"]), "--pylon-a-bottom", str(CAMS["A_bottom"]),
+                    "--pylon-b-top", str(CAMS["B_top"]), "--pylon-b-bottom", str(CAMS["B_bottom"]),
+                    "--focus", str(focus), "--setup", setup, "--station-a", a, "--station-b", b,
+                    "--leds-file", targets_path, "--no-repeat",
+                    "--notes", f"{setup}: targeted; A {where_a}; B {where_b}; board in "
+                               f"{', '.join(boards) or 'none'}"])
+        n += 1
+        if code != 0 and ask(f"   The sweep exited with {code}. Carry on? [y/N]: ").lower() != "y":
+            break
+    print(f"\n{n} targeted placement(s) swept.")
 
 
 def main():
@@ -342,6 +398,10 @@ def main():
     parser.add_argument("--phase1-focus", type=int, default=None, help="skip the focus finder")
     parser.add_argument("--shared-target", type=int, default=1,
                         help="still board poses both cameras of a pylon must see, per placement")
+    parser.add_argument("--targeted", default=None, metavar="TARGETS_JSON",
+                        help="targeted placements instead of the phases: hunt view, board, then a sweep of "
+                             "targets.py's targets + anchors only")
+    parser.add_argument("--focus", type=int, default=30, help="with --targeted")
     args = parser.parse_args()
     global CONTROL
     (CAMS["A_top"], CAMS["A_bottom"]), (CAMS["B_top"], CAMS["B_bottom"]) = (
@@ -351,6 +411,9 @@ def main():
     if args.control:
         CONTROL = Control(args.control)
         print(f"Answers come from {args.control} (Claude), not the keyboard.")
+    if args.targeted:
+        targeted(args.targeted, args.focus, args.shared_target, args.board_order)
+        return
 
     steps = [(ph, a, b) for ph in args.phases.split(",") for a, b in PAIRS]
     if args.start_at:

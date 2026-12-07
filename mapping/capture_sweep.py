@@ -330,7 +330,9 @@ def level_report(level_peaks):
     return "; ".join(parts)
 
 
-def compute_led_positions(conn, start_led, count, gap_fill, max_cov_trace):
+def compute_led_positions(conn, start_led, count, gap_fill, max_cov_trace, leds_file=None):
+    if leds_file:
+        return read_leds_file(leds_file)
     candidates = list(range(start_led, start_led + count))
     if not gap_fill:
         return candidates
@@ -340,6 +342,25 @@ def compute_led_positions(conn, start_led, count, gap_fill, max_cov_trace):
     print(f"Gap-fill: {len(candidates) - len(remaining)}/{len(candidates)} LEDs already well-covered "
           f"(cov_trace <= {max_cov_trace}) - skipping them, walking the remaining {len(remaining)}")
     return remaining
+
+
+def read_leds_file(path):
+    """The LEDs to walk from a file: targets.py's JSON (its sweep_leds) or
+    plain numbers separated by spaces, commas or newlines."""
+    import json
+    import re
+    text = open(path).read()
+    try:
+        leds = json.loads(text)
+        if isinstance(leds, dict):
+            leds = leds["sweep_leds"]
+    except ValueError:
+        leds = [int(v) for v in re.split(r"[\s,]+", text) if v.strip()]
+    leds = sorted({int(v) for v in leds})
+    if not leds or leds[0] < 0 or leds[-1] > 999:
+        raise SystemExit(f"{path}: no LEDs, or some outside 0-999")
+    print(f"Walking {len(leds)} LEDs from {path}")
+    return leds
 
 
 def record_pylon_observations(conn, sweep_id, pylon, i, obs_raw, pixel_sigma_px):
@@ -541,6 +562,9 @@ def main():
     parser.add_argument('--gain', type=int, default=255, help="manual gain, 0-255")
     parser.add_argument('--start-led', type=int, default=0, help="first LED position to walk")
     parser.add_argument('--count', type=int, default=1000, help="how many LEDs to walk, starting at --start-led")
+    parser.add_argument('--leds-file', default=None,
+                        help="walk only these LEDs (targets.py's JSON, or a list of numbers) instead of "
+                             "--start-led/--count")
     parser.add_argument('--gap-fill', action='store_true',
                          help="skip LEDs already well-covered in global_estimates instead of "
                               "walking the full --start-led/--count range - see --max-cov-trace")
@@ -681,7 +705,7 @@ def main():
                         pylon["focus"], pylon["setup"], pylon["station"])
 
                 led_positions = compute_led_positions(
-                    conn, args.start_led, args.count, args.gap_fill, args.max_cov_trace)
+                    conn, args.start_led, args.count, args.gap_fill, args.max_cov_trace, args.leds_file)
 
                 saver = (sweep_images.NullSaver() if args.no_save_images
                          else sweep_images.FrameSaver(args.image_root, sweep_id))
@@ -694,6 +718,7 @@ def main():
                     "dim_pass": "only for LEDs some camera saw a blob of at the detection level",
                     "threshold": args.threshold, "leds": [led_positions[0], led_positions[-1], len(led_positions)]
                     if led_positions else [],
+                    "led_list": led_positions if args.leds_file else None, "leds_file": args.leds_file,
                     "file_names": "led<NNNN>_bg = all off; led<NNNN>_L<level>_a<attempt>s<sample> = detection "
                                   "level; led<NNNN>_L<level>_s<sample> = extra level; tree_off/tree_dim = "
                                   "whole tree at the start",

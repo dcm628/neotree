@@ -46,9 +46,11 @@ LINES = ((0, 200), (200, 500), (500, 800), (800, 1000))
 
 
 # ---------------------------------------------------------------- calib
-def board_dirs(pattern):
-    return sorted(d for d in glob.glob(os.path.join(HERE, "calib_images", pattern))
-                  if os.path.exists(os.path.join(d, "manifest.json")))
+def board_dirs(patterns):
+    """Board placement folders matching one pattern or a list of them."""
+    patterns = [patterns] if isinstance(patterns, str) else patterns
+    return sorted({d for pat in patterns for d in glob.glob(os.path.join(HERE, "calib_images", pat))
+                   if os.path.exists(os.path.join(d, "manifest.json"))})
 
 
 def averaged_detection(d, pose, serial, ext, detector):
@@ -297,7 +299,8 @@ def core_check(args, rigs, station_rigs, labels, obs, n_live, b, res, sig, opts)
         return bc, rc, k
 
     bc, rc, k = fit(core, "core alone")
-    Rt, origin, standoff = tree_frame(bc, rc, labels)
+    Rt, origin, standoff = tree_frame(bc, rc, labels,
+                                      [k for k, name in enumerate(station_rigs) if name.startswith("p2_")] or None)
     rng = np.random.default_rng(1)
     for h in range(args.core_splits):
         perm = rng.permutation(core)
@@ -310,19 +313,22 @@ def core_check(args, rigs, station_rigs, labels, obs, n_live, b, res, sig, opts)
 
 
 # ---------------------------------------------------------------- solve
-def tree_frame(b, res, labels):
-    """World (first station's bottom camera) -> tree frame: rotation, origin."""
+def tree_frame(b, res, labels, use=None):
+    """World (first station's bottom camera) -> tree frame: rotation, origin.
+    use: the stations that define it (the phase-2 circle; targeted placements
+    stand elsewhere and at other heights), default all."""
     R, t = res.station_R, res.station_t
     Rc, tc = b._camera_transforms(R, t, res.rig_delta)
-    n = len(R)
-    cb = np.array([-Rc[2 * s].T @ tc[2 * s] for s in range(n)])
-    ct = np.array([-Rc[2 * s + 1].T @ tc[2 * s + 1] for s in range(n)])
+    use = list(range(len(R))) if use is None else list(use)
+    n = len(use)
+    cb = np.array([-Rc[2 * s].T @ tc[2 * s] for s in use])
+    ct = np.array([-Rc[2 * s + 1].T @ tc[2 * s + 1] for s in use])
     poles = ct - cb
     poles /= np.linalg.norm(poles, axis=1, keepdims=True)
-    cam_up = np.array([Rc[c][0] for c in range(2 * n)])   # each camera's raw +x (world up, tilted)
+    cam_up = np.array([Rc[2 * s + c][0] for s in use for c in (0, 1)])   # each camera's raw +x (world up, tilted)
     up_cam = cam_up.mean(0)
     up_cam /= np.linalg.norm(up_cam)
-    flipped = [labels[s] for s in range(n) if poles[s] @ up_cam < 0]
+    flipped = [labels[use[i]] for i in range(n) if poles[i] @ up_cam < 0]
     up_pole = (poles * np.sign(poles @ up_cam)[:, None]).mean(0)
     up_pole /= np.linalg.norm(up_pole)
     print(f"  up: pylons (bottom->top camera) vs cameras' +x agree within "
@@ -629,7 +635,8 @@ def cmd_solve(args):
     if args.core:
         core_check(args, rigs, station_rigs, labels, obs, n_live, b, res, sig, opts)
         return
-    Rt, origin, standoff = tree_frame(b, res, labels)
+    frame_st = [k for k, name in enumerate(station_rigs) if name.startswith("p2_")] or None
+    Rt, origin, standoff = tree_frame(b, res, labels, frame_st)
     pts = {l: Rt @ (p - origin) for l, p in res.points.items()}
     good = filter_points(pts, sig, args.max_sigma, args.max_radius)
     z = np.array([p[2] for p in good.values()])
@@ -676,7 +683,8 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
     c = sub.add_parser("calib")
-    c.add_argument("--boards", default="p2_*")
+    c.add_argument("--boards", nargs="+", default=["p2_*"],
+                   help="board placement folders (patterns under calib_images/), e.g. 'p2_*' 't_*'")
     c.add_argument("--calib-dir", default=os.path.join(HERE, "calibration_round1"))
     s = sub.add_parser("solve")
     s.add_argument("--sweeps", type=int, nargs="+", required=True)
@@ -689,7 +697,7 @@ def main():
     s.add_argument("--max-radius", type=float, default=900.0)
     s.add_argument("--max-gap", type=int, default=6)
     s.add_argument("--redetect", default=None, help="also use redetect.py's sightings of this method, e.g. relaxed_p20")
-    s.add_argument("--boards", default=None, metavar="PATTERN",
+    s.add_argument("--boards", nargs="+", default=None, metavar="PATTERN",
                    help="put these board placements' corners (calib_images/PATTERN, e.g. 'p2_*') in the fit: "
                         "they set focal lengths, stereo angles and baselines (refined) in the board's millimetres")
     s.add_argument("--board-sigma-px", type=float, default=0.5)

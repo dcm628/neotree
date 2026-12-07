@@ -363,6 +363,61 @@ Two limits found along the way:
   ~8 mm at 900. Served positions differ from the solve by median 2.1 mm, max
   9.2 mm.
 
+### Targeted re-sweep (2026-12-07, before decorating)
+
+`map_round.py solve ... --report led_report_round3.csv` lists every LED's
+status, sigma, cameras/stations and neighbour distances (plus
+`<name>_cameras.csv`). What it showed for round 3:
+- The six stations came out ~48° apart, not 60°, so they cover only 240°:
+  S1 0°, S2 317°, S3 265°, S4 214°, S5 173°, S6 119°. The 120° arc from S6
+  round to S1 faces a wall and has no station; LEDs there are seen by ~4.5
+  cameras against ~5.5 elsewhere.
+- 24 LEDs aren't measured (23 filled, 1 dropped); 18 of them are below
+  300 mm:
+  - 4 never seen: 292, 294, 390, 438;
+  - 2 seen by one camera: 200, 281;
+  - 16 had a 2-3 camera solve 180-800 mm off the wiring (glare or
+    reflections that happened to agree), rightly thrown out;
+  - 760/761 (6 cameras, 1.2 px) are ~160 mm off; probably real, and the
+    wiring filter is too strict there.
+- 11 LEDs are measured from one station only (sigma 9-13 mm); everything else
+  is under 5 mm (95%).
+
+The wall side can't take a pylon with a full view, and the tree mustn't be
+turned (branches would move), so the plan is targeted placements:
+- `targets.py led_report_round3.csv` ranks candidates. Not measured
+  (needs a stereo pair) beats one station / sigma > 6 mm (needs one more
+  camera). A run of 2+ weak LEDs in a row, a strand end (300 mm joint) or an
+  output's end adds to the score, because the neighbours can't vouch for it.
+  It also picks ~200 anchors: well-measured LEDs near the targets plus a
+  spread over the tree, to tie each new placement into the joint fit. The
+  sweep lights targets + anchors only: 244 LEDs, ~4 min instead of ~17.
+- `hunt.py` (live view) lights the top 40 targets at once and labels every
+  blob. The targets blink a 4-of-8 code: 10 frames a cycle, ~2-2.5 s. A
+  merged pair or a camera that moved fails the code (`?`). The panel shows
+  which cameras see each target and whether this placement fixes it. Green
+  means the sweep's own detector would take the blob, yellow is a glow only.
+  `m` toggles a steady view (all on, smooth) for moving a camera.
+- `mapping_session.py --targeted targets.json` runs each placement: HUNT,
+  BOARD per pylon, then a SWEEP with `capture_sweep.py --leds-file`.
+  Setups are named `t_<name>`, stations `<name>A`/`<name>B`.
+
+Ideas for placements: a low pylon (bottom camera ~0.25 m, tilted up under
+the lowest branches) for the bottom; from the wall side, through gaps in the
+branches. Keep focus 30, so the cameras share intrinsics with phase 2.
+
+Afterwards (sweeps N...):
+```
+python3 map_round.py calib --boards 'p2_*' 't_*' --calib-dir calibration_round4
+python3 redetect.py run --sweeps N...
+python3 map_round.py solve --sweeps 21 22 23 N... --calib-dir calibration_round4 \
+    --redetect relaxed_p20 --boards 'p2_*' 't_*' --share-intrinsics \
+    --board-sigma-px 0.15 --wire-limit-mm 0 --report led_report_round4.csv \
+    --csv positions_round4.csv --header generated_pos_config_round4.hpp
+```
+The tree frame (up, trunk circle, floor) still comes from the phase-2
+stations only (`p2_*` setups), so the new placements don't move it.
+
 ### Session day — phase 1
 
 1. **Aim the rig for phase 1.** Pylons with cameras at about 1.30 m and
