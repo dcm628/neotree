@@ -51,7 +51,51 @@ PHASES = {
 }
 
 
+class Control:
+    """Answers from a file instead of the keyboard (--control), for a Pi with
+    only a monitor: each line appended to the file answers the next prompt
+    (an empty line = Enter / the default), e.g. from another machine:
+        ssh treepi 'echo >> ~/workspace/neotree/mapping/session_control.txt'
+        ssh treepi 'echo r >> ~/workspace/neotree/mapping/session_control.txt'"""
+
+    def __init__(self, path):
+        self.path = path
+        open(path, "w").close()
+        self.pos = 0
+        self.pending = []
+
+    def _read(self):
+        with open(self.path, "rb") as f:
+            f.seek(self.pos)
+            data = f.read()
+        if b"\n" in data:
+            complete = data[:data.rindex(b"\n") + 1]
+            self.pos += len(complete)
+            self.pending += complete.decode().split("\n")[:-1]
+
+    def poll(self):
+        """The next answer if one is waiting, else None."""
+        self._read()
+        return self.pending.pop(0) if self.pending else None
+
+    def wait(self):
+        import time
+        while True:
+            line = self.poll()
+            if line is not None:
+                return line
+            time.sleep(0.2)
+
+
+CONTROL = None
+
+
 def ask(prompt, default=""):
+    if CONTROL:
+        print(prompt + "  [waiting for Claude]", end="", flush=True)
+        answer = CONTROL.wait().strip()
+        print(f"  -> {answer or '(Enter)'}", flush=True)
+        return answer or default
     try:
         answer = input(prompt).strip()
     except EOFError:
@@ -61,7 +105,7 @@ def ask(prompt, default=""):
 
 def run(args):
     print("\n$ " + " ".join(args[1:]) + "\n", flush=True)
-    return subprocess.run(args, cwd=HERE).returncode
+    return subprocess.run(args, cwd=HERE, stdin=subprocess.DEVNULL if CONTROL else None).returncode
 
 
 def aim_preview(phase, a, b, focus):
@@ -87,15 +131,77 @@ def aim_preview(phase, a, b, focus):
         while ok is None:
             frames = [neocam.capture_frame(c) for c in caps]
             key = pv.show(pv.tile(frames, labels, pv.crosshair), banner)
-            if key in (ord(" "), 13):
-                ok = True
-            elif key == ord("q"):
+            line = CONTROL.poll() if CONTROL else None
+            if key == ord("q") or (line is not None and line.strip() == "q"):
                 ok = False
+            elif key in (ord(" "), 13) or line is not None:
+                ok = True
     finally:
         for cap in caps:
             cap.release()
         pv.close()
     return ok
+
+
+def live_ask(prompt, cams, labels, focus, default=""):
+    """ask() with a live view of `cams` on the display while waiting - with the
+    ChArUco corners each camera detects marked, and whether it sees the board -
+    so the board can be positioned by watching the monitor."""
+    caps = neocam.initialize_video_capture(cams)
+    if caps is None:
+        print("(couldn't open the cameras for the live view)")
+        return ask(prompt, default)
+    import calibration_board as calib
+    import session_preview as pv
+    detector = calib.make_detector()
+    for cap in caps:
+        cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+        cap.set(cv2.CAP_PROP_FPS, 30)
+        cap.set(cv2.CAP_PROP_AUTO_EXPOSURE, 3)
+        cap.set(cv2.CAP_PROP_AUTOFOCUS, 0)
+        cap.set(cv2.CAP_PROP_FOCUS, focus)
+    print(prompt + ("  [waiting for Claude]" if CONTROL else "  [Enter/space in the camera window]"),
+          end="", flush=True)
+    answer = None
+    try:
+        while answer is None:
+            frames = [neocam.capture_frame(c) for c in caps]
+            found = []
+            for f in frames:
+                pts = []
+                if f is not None:
+                    corners, ids, _a, _b = detector.detectBoard(cv2.cvtColor(f, cv2.COLOR_BGR2GRAY))
+                    if ids is not None:
+                        pts = [tuple(c.ravel()) for c in corners]
+                found.append(pts)
+
+            def decorate(i, view, raw_w):
+                pv.crosshair(i, view, raw_w)
+                ok = len(found[i]) >= calib.MIN_CORNERS_FOR_CAPTURE
+                color = (0, 255, 0) if ok else (0, 160, 255) if found[i] else (0, 0, 255)
+                for (x, y) in found[i]:
+                    cv2.circle(view, pv.to_view(x, y, raw_w), 2, color, -1)
+                text = f"BOARD SEEN ({len(found[i])} corners)" if ok else \
+                    f"partly seen ({len(found[i])})" if found[i] else "no board"
+                cv2.rectangle(view, (0, view.shape[0] - 30), (view.shape[1], view.shape[0]), (0, 0, 0), -1)
+                cv2.putText(view, text, (6, view.shape[0] - 9), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2, cv2.LINE_AA)
+
+            key = pv.show(pv.tile(frames, labels, decorate), "POSITION THE BOARD - both views need 'BOARD SEEN'")
+            line = CONTROL.poll() if CONTROL else None
+            if line is not None:
+                answer = line.strip()
+            elif key in (ord(" "), 13):
+                answer = ""
+            elif key != 255 and chr(key).isalpha():
+                answer = chr(key)
+    finally:
+        for cap in caps:
+            cap.release()
+        pv.close()
+    print(f"  -> {answer or '(Enter)'}", flush=True)
+    return answer or default
 
 
 def board_dir(setup):
@@ -121,7 +227,8 @@ def shared_counts(out_dir):
 def find_focus():
     print("\nFOCUS (phase 1): hold the board still about 1.1 m in front of a pylon, facing it, room lights on.")
     while True:
-        ask("Enter when the board is in place: ")
+        live_ask("Enter when the board is in place: ", list(CAMS.values()),
+                 ["A top", "A bottom", "B top", "B bottom"], 30)
         proc = subprocess.Popen([sys.executable, "board_check.py", "focus", "--distance-mm", "1100"], cwd=HERE,
                                 stdout=subprocess.PIPE, text=True)
         suggested = None
@@ -139,7 +246,7 @@ def find_focus():
             return int(f)
 
 
-def station_pair(phase, a, b, focus, target):
+def station_pair(phase, a, b, focus, target, start_pylon="A"):
     setup = f"p{phase}_{a}{b}"
     ph = PHASES[phase]
     print("\n" + "=" * 72)
@@ -148,9 +255,17 @@ def station_pair(phase, a, b, focus, target):
     print(f"  {ph['cameras']}; focus {focus}")
     print("=" * 72)
 
-    print("\n1. AIM - room lights on. Move the pylons, then aim with the live view.")
-    if not aim_preview(phase, a, b, focus):
-        return False
+    boards = []
+    if start_pylon == "B":
+        # Resuming: aimed already and pylon A's board captures kept.
+        import glob
+        boards = sorted(os.path.relpath(d, HERE) for d in glob.glob(os.path.join(HERE, "calib_images", f"{setup}_A*"))
+                        if shared_counts(os.path.relpath(d, HERE)).get("A", 0))
+        print(f"\nResuming at pylon B's board; keeping pylon A's: {', '.join(boards) or 'none found'}")
+    else:
+        print("\n1. AIM - room lights on. Move the pylons, then aim with the live view.")
+        if not aim_preview(phase, a, b, focus):
+            return False
 
     print("\n2. BOARD - room lights ON. Don't touch the cameras from here until the sweep is done.")
     print("   Two placements per pylon, held still where BOTH of its cameras see it: square-on, then tilted.")
@@ -159,14 +274,17 @@ def station_pair(phase, a, b, focus, target):
         "TILTED: the same distance and height, moved a little, with the board turned ~25 deg left or right "
         "(or tipped back ~20 deg) - well under 45 deg",
     ]
-    boards = []
     for pylon, top, bottom in (("A", CAMS["A_top"], CAMS["A_bottom"]), ("B", CAMS["B_top"], CAMS["B_bottom"])):
+        if pylon < start_pylon:
+            continue
+        station = a if pylon == "A" else b
+        view_labels = [f"pylon {pylon} top ({station})", f"pylon {pylon} bottom ({station})"]
         n = 0
         k = 0
         while True:
             how = placements[k] if k < len(placements) else "ANOTHER: a new spot and angle, well under 45 deg"
-            ask(f"\n   PYLON {pylon} (at {a if pylon == 'A' else b}), placement {k + 1} - {how}. "
-                f"Enter to capture: ")
+            live_ask(f"\n   PYLON {pylon} (at {station}), placement {k + 1} - {how}. Enter to capture: ",
+                     [top, bottom], view_labels, focus)
             placement_dir = board_dir(f"{setup}_{pylon}")
             run([sys.executable, "capture_calibration_images.py", "--out-dir", placement_dir,
                  "--cameras", str(top), str(bottom), "--pylon", f"{pylon}:{top}:{bottom}",
@@ -178,8 +296,8 @@ def station_pair(phase, a, b, focus, target):
                 boards.append(placement_dir)
             print(f"   pylon {pylon}: {got} pose(s) seen by both cameras in {placement_dir} ({n} at this station)")
             if got == 0:
-                if ask("   Not seen by both cameras. [r]etry or [s]kip this placement? [r]: ",
-                       "r").lower().startswith("s"):
+                if live_ask("   Not seen by both cameras. Reposition, then [r]etry, or [s]kip this placement? [r]: ",
+                            [top, bottom], view_labels, focus, "r").lower().startswith("s"):
                     k += 1
                     if k >= len(placements):
                         break
@@ -207,12 +325,29 @@ def station_pair(phase, a, b, focus, target):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--phases", default="2,1", help="order of phases (default: 2 then 1)")
+    # Confirmed by covering each lens, 2026-12-06 (the cameras moved between
+    # pylons when the rig was rebuilt downstairs).
+    parser.add_argument("--pylon-a", default="6:2", metavar="TOP:BOTTOM",
+                        help="pylon A's camera ids, top:bottom (check with the aim view)")
+    parser.add_argument("--pylon-b", default="0:4", metavar="TOP:BOTTOM")
+    parser.add_argument("--control", default=None,
+                        help="read answers from this file instead of the keyboard (see Control)")
     parser.add_argument("--start-at", default=None, help="resume at this setup, e.g. p2_S3S4")
+    parser.add_argument("--start-pylon", choices=["A", "B"], default="A",
+                        help="with --start-at: B resumes at pylon B's board (aimed, pylon A's board kept)")
     parser.add_argument("--phase2-focus", type=int, default=30)
     parser.add_argument("--phase1-focus", type=int, default=None, help="skip the focus finder")
     parser.add_argument("--shared-target", type=int, default=1,
                         help="still board poses both cameras of a pylon must see, per placement")
     args = parser.parse_args()
+    global CONTROL
+    (CAMS["A_top"], CAMS["A_bottom"]), (CAMS["B_top"], CAMS["B_bottom"]) = (
+        tuple(int(v) for v in args.pylon_a.split(":")), tuple(int(v) for v in args.pylon_b.split(":")))
+    for name, cam in CAMS.items():
+        print(f"{name}: camera {cam} (serial {neocam.camera_identity(cam)['serial']})")
+    if args.control:
+        CONTROL = Control(args.control)
+        print(f"Answers come from {args.control} (Claude), not the keyboard.")
 
     steps = [(ph, a, b) for ph in args.phases.split(",") for a, b in PAIRS]
     if args.start_at:
@@ -223,13 +358,14 @@ def main():
     print("Session plan: " + ", ".join(f"p{ph}_{a}{b}" for ph, a, b in steps))
 
     focus = {"2": args.phase2_focus, "1": args.phase1_focus}
-    for ph, a, b in steps:
+    for n_step, (ph, a, b) in enumerate(steps):
         if focus[ph] is None:
             print("\nPhase 1 setup: move the pylons to the phase-1 positions first (1.1 m), cameras at "
                   "~1.30/1.90 m.")
             focus[ph] = find_focus()
             print(f"Phase 1 focus: {focus[ph]} (resume later with --phase1-focus {focus[ph]})")
-        if not station_pair(ph, a, b, focus[ph], args.shared_target):
+        if not station_pair(ph, a, b, focus[ph], args.shared_target,
+                            args.start_pylon if n_step == 0 else "A"):
             print(f"\nStopped before finishing p{ph}_{a}{b}. Resume with --start-at p{ph}_{a}{b}"
                   + (f" --phase1-focus {focus['1']}" if focus["1"] else ""))
             return
