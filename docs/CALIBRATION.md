@@ -292,17 +292,25 @@ On sweeps 21-23 (all with `--redetect relaxed_p20`):
 - The board-anchored map is ~10% larger horizontally and ~6% vertically
   (above the bottom cameras). Baselines come out 580-585 mm (board-only:
   575-579), focal lengths 0.4-2.8% above board-only.
-- Still open: it breaks the 100 mm wiring limit more often (48% of
-  neighbours vs 33%; 22% over 120 mm vs 8%). Either there's more than 100 mm
-  of wire between LEDs, or the scale is still off. The board alone can't
-  settle this: there are only 2 poses per setup (one straight, one tilted),
-  so even weighted tightly, each stereo angle still moves 8-9 mrad.
-- The 2.3 m stand-off agrees with neither fit.
-- What settles it:
-  - a tape measure: the stand-off at the current S5/S6 pylons, the top LED's
-    height and the bottom cameras' heights, and the wire between two LEDs;
-  - for the board to decide it on its own: an intrinsics session per camera
-    at focus 30 (30+ views), then 2 poses per setup pin the stereo to ~1 mrad.
+- The 100 mm wiring limit was wrong as a distance limit. It's the wire
+  between LEDs, but the map measures the emitters, and each emitter sits some
+  way from where the wire enters and leaves its LED. Turned in line with the
+  wire, that adds up to twice the offset. As a soft constraint in the fit (5 mm
+  one-sided), it is what shrank round 1-2. Without it (`--wire-limit-mm 0`):
+
+| Fit | Board corners | LED RMS | Stand-off | Top LED | Neighbours median / 90% / 95% |
+|---|---|---|---|---|---|
+| No board, no wiring constraint | - | 1.15 px | 2004 mm | 1807 mm | 99 / 133 / 140 mm |
+| Board 0.15 px, no wiring constraint | 0.16 px | 1.16 px | 2020 mm | 1813 mm | 99 / 134 / 142 mm |
+
+  The LEDs alone now agree with the board within 1% and fit better than with
+  the constraint. Emitter to emitter, neighbours run up to ~140 mm (95%).
+  The fit with the board barely moves with or without the constraint, so the
+  board is holding the scale.
+- The 2.3 m stand-off still disagrees with both (2.0 m). A tape measure at
+  the S5/S6 pylons would confirm the absolute scale.
+- For the board to decide this on its own, without the LEDs: an intrinsics
+  session per camera at focus 30 (30+ views).
 
 ### Session day — phase 1
 

@@ -434,6 +434,12 @@ def cmd_solve(args):
     for k, v in rigs.items():
         T = v.T_rel
         print(f"  rig {k}: baseline {np.linalg.norm(T):.0f} mm")
+    def wires(leds):
+        # Emitter to emitter: the wire plus each LED's offset from its wire junction, so not a strict 100.
+        if args.wire_limit_mm <= 0:
+            return None
+        return bundle.wiring_limits(leds, pitch_mm=args.wire_limit_mm, joint_mm=args.wire_limit_mm + 200.0)
+
     opts = dict(refine_rigs=True, rig_prior_mrad=args.rig_prior_mrad, refine_intrinsics=True,
                 focal_prior=args.focal_prior, centre_prior_px=args.centre_prior_px, k_prior=(0.1, 0.2))
     if args.boards:
@@ -446,7 +452,7 @@ def cmd_solve(args):
         opts.update(share_intrinsics=shared_intrinsics(rigs))
     if args.redetect:
         live = bundle.Observations(obs.station[:n_live], obs.cam[:n_live], obs.led[:n_live], obs.uv[:n_live])
-        b0 = bundle.Bundle(rigs, station_rigs, live, wiring=bundle.wiring_limits(set(live.led.tolist())), **opts)
+        b0 = bundle.Bundle(rigs, station_rigs, live, wiring=wires(set(live.led.tolist())), **opts)
         b0.solve()
         ok = consensus(b0, obs)
         print(f"  consensus with the live fit's cameras: live {ok[:n_live].sum()}/{n_live}, "
@@ -454,7 +460,7 @@ def cmd_solve(args):
         n_live = int(ok[:n_live].sum())
         order = np.r_[np.nonzero(ok[:len(ok)])[0]]
         obs = bundle.Observations(obs.station[order], obs.cam[order], obs.led[order], obs.uv[order])
-    wiring = bundle.wiring_limits(set(obs.led.tolist()))
+    wiring = wires(set(obs.led.tolist()))
     b = bundle.Bundle(rigs, station_rigs, obs, wiring=wiring, **opts)
     t0 = time.time()
     res = b.solve()
@@ -549,6 +555,9 @@ def main():
     s.add_argument("--share-intrinsics", action="store_true",
                    help="one set of intrinsics per physical camera (serial + focus) across setups")
     s.add_argument("--no-write", action="store_true", help="report only: no CSV, header or DB row")
+    s.add_argument("--wire-limit-mm", type=float, default=100.0,
+                   help="soft limit on neighbouring LEDs' distance (emitter to emitter: the 100 mm of wire plus "
+                        "each LED's offset from it); 0 = no wiring constraint")
     s.add_argument("--csv", default=os.path.join(HERE, "positions_round1.csv"))
     s.add_argument("--header", default=os.path.join(HERE, "generated_pos_config_round1.hpp"))
     args = p.parse_args()
