@@ -1,0 +1,369 @@
+"""
+A first full processing round on the 2026-12-06 whole-tree sweeps (21-23),
+before the proper per-focus intrinsics sessions exist (docs/CALIBRATION.md).
+
+  calib  - provisional calibrations from the per-station board placements
+           (calib_images/<setup>_<pylon>*): each camera's intrinsics from
+           all its board views pooled across setups (only ~6-7 views, so a
+           constrained model), then each setup's stereo per pylon with those
+           intrinsics fixed. Written to a separate folder (default
+           calibration_round1/) so they never pass for the real calibration.
+  solve  - the joint fit (bundle.py) over the sweeps, with the intrinsic
+           priors loosened to match these weaker calibrations; then the tree
+           frame (up from the pylons, trunk from the circle of stations),
+           outlier filtering and short-gap filling along the wiring.
+           Writes positions_round1.csv and the firmware header.
+
+The tree frame: z up, mm, z = 0 at the floor (from the bottom cameras'
+nominal 650 mm height), x towards the first sweep's pylon A station.
+
+Usage (on the Pi, venv active, from mapping/):
+    python3 map_round.py calib
+    python3 map_round.py solve --sweeps 21 22 23
+"""
+import argparse
+import csv
+import glob
+import json
+import math
+import os
+import time
+from collections import defaultdict
+
+import cv2
+import numpy as np
+
+import bundle
+import calibration_board as calib
+import map_phases
+import pylon_geometry as geom
+import sweep_db
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+FOCAL_GUESS_PX = 940.0          # docs: portrait C920s, 68.5 x 41.9 deg
+BOTTOM_CAMERA_HEIGHT_MM = 650.0  # phase 2 layout (top ~1250)
+LINES = ((0, 200), (200, 500), (500, 800), (800, 1000))
+
+
+# ---------------------------------------------------------------- calib
+def board_dirs(pattern):
+    return sorted(d for d in glob.glob(os.path.join(HERE, "calib_images", pattern))
+                  if os.path.exists(os.path.join(d, "manifest.json")))
+
+
+def averaged_detection(d, pose, serial, ext, detector):
+    """Board corners averaged over the pose's kept still frames: {id: (u, v)}."""
+    names = [f"pose{pose:03d}_{serial}{ext}"] + [f"pose{pose:03d}_{serial}_f{k}{ext}" for k in range(1, 10)]
+    acc = defaultdict(list)
+    for n in names:
+        p = os.path.join(d, n)
+        if not os.path.exists(p):
+            continue
+        img = cv2.imread(p, cv2.IMREAD_GRAYSCALE)
+        if img is None:
+            continue
+        corners, ids, _mc, _mi = detector.detectBoard(img)
+        if ids is None:
+            continue
+        for i, c in zip(ids.flatten(), corners):
+            acc[int(i)].append(c.reshape(2))
+    if not acc:
+        return {}
+    need = max(1, (max(len(v) for v in acc.values()) + 1) // 2)
+    return {i: np.mean(v, axis=0) for i, v in acc.items() if len(v) >= need}
+
+
+def collect(dirs):
+    board, detector = calib.make_board(), calib.make_detector()
+    views = defaultdict(list)        # serial -> [(dir, pose, {id: uv})]
+    pairs = defaultdict(list)        # (setup, pylon, bottom, top) -> [(bottom dets, top dets)]
+    for d in dirs:
+        m = json.load(open(os.path.join(d, "manifest.json")))
+        ext = m.get("image_ext", ".jpg")
+        for p in m["poses"]:
+            dets = {s: averaged_detection(d, p["pose"], s, ext, detector) for s in p["saved"]}
+            for s, det in dets.items():
+                if len(det) >= calib.MIN_CORNERS_FOR_CAPTURE:
+                    views[s].append((os.path.basename(d), p["pose"], det))
+            for py in m.get("pylons", []):
+                if py["bottom"] in dets and py["top"] in dets:
+                    pairs[(m.get("setup"), py["name"], py["bottom"], py["top"])].append(
+                        (dets[py["bottom"]], dets[py["top"]], os.path.basename(d)))
+    return board, views, pairs, m["resolution"], m["focus"]
+
+
+def fit_intrinsics(board, views, size, fix_centre):
+    obj, img = [], []
+    for _d, _p, det in views:
+        ids = np.array(sorted(det), dtype=np.int32)
+        corners = np.array([det[i] for i in ids], dtype=np.float32).reshape(-1, 1, 2)
+        o, i = board.matchImagePoints(corners, ids.reshape(-1, 1))
+        obj.append(o)
+        img.append(i)
+    K0 = np.array([[FOCAL_GUESS_PX, 0, size[0] / 2], [0, FOCAL_GUESS_PX, size[1] / 2], [0, 0, 1]])
+    flags = cv2.CALIB_USE_INTRINSIC_GUESS | cv2.CALIB_FIX_K3 | cv2.CALIB_ZERO_TANGENT_DIST
+    if fix_centre:
+        flags |= cv2.CALIB_FIX_PRINCIPAL_POINT
+    rms, K, D, _r, _t, std, _se, per_view = cv2.calibrateCameraExtended(
+        obj, img, tuple(size), K0.copy(), np.zeros(5), flags=flags)
+    return rms, K, D.ravel(), std.ravel(), per_view.ravel()
+
+
+def cmd_calib(args):
+    dirs = board_dirs(args.boards)
+    print(f"{len(dirs)} board placement folders: {', '.join(os.path.basename(d) for d in dirs)}")
+    board, views, pairs, size, focus = collect(dirs)
+    os.makedirs(args.calib_dir, exist_ok=True)
+    intr = {}
+    for serial, v in sorted(views.items()):
+        rms, K, D, std, per_view = fit_intrinsics(board, v, size, fix_centre=False)
+        centre_free = std[2] < 15 and std[3] < 15 and abs(K[0, 2] - size[0] / 2) < 60 and abs(K[1, 2] - size[1] / 2) < 60
+        how = "centre fitted"
+        if not centre_free:
+            rms, K, D, std, per_view = fit_intrinsics(board, v, size, fix_centre=True)
+            how = "centre held at the image centre (too few views to fit it)"
+        print(f"\n{serial}: {len(v)} views, RMS {rms:.2f}px, f={K[0, 0]:.1f}/{K[1, 1]:.1f} (+-{std[0]:.1f}), "
+              f"c=({K[0, 2]:.1f}, {K[1, 2]:.1f}) (+-{std[2]:.1f}, {std[3]:.1f}), k1={D[0]:+.3f} k2={D[1]:+.3f}; {how}")
+        intr[serial] = (K, D)
+        with open(os.path.join(args.calib_dir, f"intrinsics_{serial}_f{focus}.json"), "w") as f:
+            json.dump({"serial": serial, "image_width": size[0], "image_height": size[1], "focus": focus,
+                       "camera_matrix": K.tolist(), "dist_coeffs": D.tolist(), "rms_reprojection_error_px": rms,
+                       "num_views": len(v), "std": std[:6].tolist(), "provisional": True,
+                       "note": f"map_round.py from {len(v)} station board views; {how}"}, f, indent=2)
+
+    board_3d = board.getChessboardCorners() * 1000.0
+    for (setup, pylon, bottom, top), pp in sorted(pairs.items()):
+        obj, i1, i2 = [], [], []
+        for db, dt, _d in pp:
+            common = sorted(set(db) & set(dt))
+            if len(common) < 15:
+                continue
+            obj.append(np.array([board_3d[i] / 1000.0 for i in common], dtype=np.float32))
+            i1.append(np.array([db[i] for i in common], dtype=np.float32))
+            i2.append(np.array([dt[i] for i in common], dtype=np.float32))
+        if not obj:
+            print(f"\n{setup} {pylon}: no pose both cameras saw - no stereo")
+            continue
+        (K1, D1), (K2, D2) = intr[bottom], intr[top]
+        rms, *_k, R, T, _E, _F = cv2.stereoCalibrate(obj, i1, i2, K1, D1, K2, D2, tuple(size),
+                                                     flags=cv2.CALIB_FIX_INTRINSIC)
+        top_c = (-R.T @ T).ravel() * 1000.0
+        ang = np.degrees(np.linalg.norm(cv2.Rodrigues(R)[0]))
+        print(f"\n{setup} pylon {pylon} (bottom {bottom}, top {top}): {len(obj)} poses, RMS {rms:.2f}px, "
+              f"top camera at {np.round(top_c).tolist()} mm in the bottom camera's frame "
+              f"(baseline {np.linalg.norm(top_c):.0f} mm; +x = up), turned {ang:.1f} deg")
+        out = os.path.join(args.calib_dir, setup)
+        os.makedirs(out, exist_ok=True)
+        with open(os.path.join(out, f"stereo_{pylon}.json"), "w") as f:
+            json.dump({"pylon": pylon, "top_serial": top, "bottom_serial": bottom, "focus": focus, "setup": setup,
+                       "image_width": size[0], "image_height": size[1], "rotation_matrix": R.tolist(),
+                       "translation_mm": (T.ravel() * 1000.0).tolist(), "top_center_in_bottom_frame_mm": top_c.tolist(),
+                       "baseline_mm": float(np.linalg.norm(top_c)), "rms_reprojection_error_px": rms,
+                       "num_poses": len(obj), "provisional": True}, f, indent=2)
+
+
+# ---------------------------------------------------------------- solve
+def tree_frame(b, res, labels):
+    """World (first station's bottom camera) -> tree frame: rotation, origin."""
+    R, t = res.station_R, res.station_t
+    Rc, tc = b._camera_transforms(R, t, res.rig_delta)
+    n = len(R)
+    cb = np.array([-Rc[2 * s].T @ tc[2 * s] for s in range(n)])
+    ct = np.array([-Rc[2 * s + 1].T @ tc[2 * s + 1] for s in range(n)])
+    poles = ct - cb
+    poles /= np.linalg.norm(poles, axis=1, keepdims=True)
+    cam_up = np.array([Rc[c][0] for c in range(2 * n)])   # each camera's raw +x (world up, tilted)
+    up_cam = cam_up.mean(0)
+    up_cam /= np.linalg.norm(up_cam)
+    flipped = [labels[s] for s in range(n) if poles[s] @ up_cam < 0]
+    up_pole = (poles * np.sign(poles @ up_cam)[:, None]).mean(0)
+    up_pole /= np.linalg.norm(up_pole)
+    print(f"  up: pylons (bottom->top camera) vs cameras' +x agree within "
+          f"{np.degrees(np.arccos(np.clip(up_pole @ up_cam, -1, 1))):.1f} deg; "
+          f"pylons' spread {np.degrees(np.arccos(np.clip(poles @ up_pole * np.sign(poles @ up_cam), -1, 1))).max():.1f} deg max")
+    if flipped:
+        print(f"  NOTE: top/bottom labels look swapped at: {', '.join(flipped)}")
+    up = up_pole + up_cam
+    up /= np.linalg.norm(up)
+    # Trunk: the centre of the circle the stations stand on (horizontal plane).
+    e1 = np.cross(up, [1.0, 0, 0])
+    if np.linalg.norm(e1) < 0.1:
+        e1 = np.cross(up, [0, 1.0, 0])
+    e1 /= np.linalg.norm(e1)
+    e2 = np.cross(up, e1)
+    P = np.vstack([cb, ct])
+    h = np.c_[P @ e1, P @ e2]
+    A = np.c_[2 * h, np.ones(len(h))]
+    sol, *_ = np.linalg.lstsq(A, (h ** 2).sum(1), rcond=None)
+    cx, cy = sol[:2]
+    radius = math.sqrt(sol[2] + cx * cx + cy * cy)
+    dist = np.hypot(h[:, 0] - cx, h[:, 1] - cy)
+    print(f"  stations stand {radius:.0f} mm from the trunk (spread {dist.min():.0f}-{dist.max():.0f}; set at 2300)")
+    floor = np.mean(np.minimum(cb @ up, ct @ up)) - BOTTOM_CAMERA_HEIGHT_MM   # the lower camera, whatever its label
+    origin = cx * e1 + cy * e2 + floor * up
+    # x towards station 0's pylon.
+    xdir = cb[0] - origin
+    xdir -= (xdir @ up) * up
+    xdir /= np.linalg.norm(xdir)
+    ydir = np.cross(up, xdir)
+    Rt = np.vstack([xdir, ydir, up])          # rows: tree axes in world
+    heights = (np.vstack([cb, ct]) - origin) @ up
+    print(f"  camera heights: bottom {np.round(heights[:n]).astype(int).tolist()}, "
+          f"top {np.round(heights[n:]).astype(int).tolist()} mm")
+    return Rt, origin, radius
+
+
+def filter_points(pts, sig, max_sigma, max_radius):
+    keep = {l for l, p in pts.items() if sig[l] <= max_sigma and math.hypot(p[0], p[1]) <= max_radius
+            and -150 <= p[2] <= 2600}
+    print(f"  {len(pts) - len(keep)} dropped for sigma > {max_sigma} mm or outside the tree's volume")
+    # Wiring: drop LEDs too far from BOTH their solved neighbours (one bad blob).
+    for _ in range(5):
+        bad = set()
+        for l in keep:
+            lim = []
+            for j in (l - 1, l + 1):
+                if j in keep and any(a <= min(l, j) and max(l, j) < b for a, b in LINES):
+                    L = 300.0 if max(l, j) % 100 == 0 else 100.0
+                    lim.append(np.linalg.norm(pts[l] - pts[j]) > L + 60)
+            if len(lim) == 2 and all(lim):
+                bad.add(l)
+        if not bad:
+            break
+        keep -= bad
+        print(f"  {len(bad)} dropped as far from both wiring neighbours: {sorted(bad)[:20]}")
+    return {l: pts[l] for l in keep}
+
+
+def fill_gaps(pts, max_gap):
+    out, filled = dict(pts), {}
+    for a, b in LINES:
+        known = sorted(l for l in pts if a <= l < b)
+        for i, j in zip(known, known[1:]):
+            if 1 < j - i <= max_gap + 1:
+                for k in range(i + 1, j):
+                    f = (k - i) / (j - i)
+                    filled[k] = (1 - f) * pts[i] + f * pts[j]
+    out.update(filled)
+    return out, set(filled)
+
+
+def cyl(p):
+    x, y, z = p
+    r = int(math.sqrt(x * x + y * y))
+    w = math.atan2(y, x)
+    if w < 0:
+        w += 2 * math.pi
+    return int(z), r, int(math.degrees(w))
+
+
+def write_header(path, pts, measured, filled, note):
+    lines = []
+    for led in range(1000):
+        if led in pts:
+            z, r, w = cyl(pts[led])
+            tag = "" if led in measured else "  (filled)"
+        else:
+            z, r, w = geom.NULL_Z_MM, geom.NULL_RADIUS_MM, geom.NULL_OMEGA_DEG
+            tag = ""
+        lines.append(f"    {{{z}, {r}, {w}}},  // led {led}{tag}")
+    with open(path, "w", newline="\n") as f:
+        f.write("#pragma once\n"
+                "// AUTO-GENERATED by mapping/map_round.py - do not hand-edit.\n"
+                f"// {note}\n"
+                f"// {len(measured)} LEDs measured, {len(filled)} filled along the wiring between measured\n"
+                f"// neighbours, {1000 - len(pts)} unmapped (pylon_geometry's null sentinel).\n"
+                f"// Tree frame: mm, z up from the floor, x towards the first sweep's pylon A.\n"
+                f"// Generated {time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime())}.\n"
+                "#include \"dcm_physics_math.hpp\"\n#include <array>\n\n"
+                "constexpr std::array<cylindrical_coordinates, 1000> generated_led_coordinates = {{\n"
+                + "\n".join(lines) + "\n}};\n")
+
+
+def cmd_solve(args):
+    conn = sweep_db.connect(args.db)
+    rigs, station_rigs, labels, obs = map_phases.load_sweeps(conn, args.sweeps, args.calib_dir)
+    print(f"{len(obs.led)} sightings of {len(set(obs.led.tolist()))} LEDs from {len(station_rigs)} stations")
+    for k, v in rigs.items():
+        T = v.T_rel
+        print(f"  rig {k}: baseline {np.linalg.norm(T):.0f} mm")
+    wiring = bundle.wiring_limits(set(obs.led.tolist()))
+    b = bundle.Bundle(rigs, station_rigs, obs, refine_rigs=True, rig_prior_mrad=args.rig_prior_mrad,
+                      refine_intrinsics=True, focal_prior=args.focal_prior, centre_prior_px=args.centre_prior_px,
+                      k_prior=(0.1, 0.2), wiring=wiring)
+    t0 = time.time()
+    res = b.solve()
+    sig = {l: float(np.sqrt(np.trace(res.cov[l]))) if np.all(np.isfinite(res.cov[l])) else 1e6 for l in res.points}
+    nst = np.array([res.n_stations[l] for l in res.points])
+    fin = np.array([s for s in sig.values() if s < 1e5])
+    print(f"solved in {time.time() - t0:.0f}s: {len(res.points)} LEDs, RMS {res.rms_px:.2f}px, "
+          f"{res.dropped} sightings rejected; stations per LED 1:{(nst == 1).sum()} 2:{(nst == 2).sum()} "
+          f"3+:{(nst >= 3).sum()}; sigma median {np.median(fin):.1f} mm, 90% {np.percentile(fin, 90):.1f} mm")
+    print(f"  {len(b.single_sighting)} LEDs seen by only one camera - not placeable")
+    for k, v in res.rig_delta.items():
+        print(f"  rig {k}: stereo angle corrected by {np.linalg.norm(v) * 1000:.1f} mrad")
+    for k, v in res.intrinsics.items():
+        base = b.base_intr[b.cam_keys.index(k)]
+        print(f"  {k[0].split(':')[0]}:{k[0].split(':')[1]} {'top' if k[1] else 'bottom'}: "
+              f"f {v[0]:.0f} (board {base[0]:.0f}), c ({v[2]:.0f}, {v[3]:.0f}) (board {base[2]:.0f}, {base[3]:.0f})")
+
+    Rt, origin, standoff = tree_frame(b, res, labels)
+    pts = {l: Rt @ (p - origin) for l, p in res.points.items()}
+    good = filter_points(pts, sig, args.max_sigma, args.max_radius)
+    z = np.array([p[2] for p in good.values()])
+    r = np.array([math.hypot(p[0], p[1]) for p in good.values()])
+    print(f"kept {len(good)} LEDs: height {z.min():.0f}-{z.max():.0f} mm (top 1% {np.percentile(z, 99):.0f}), "
+          f"radius median {np.median(r):.0f}, 95% {np.percentile(r, 95):.0f} mm")
+    for a, bb in LINES:
+        n = sum(1 for l in good if a <= l < bb)
+        print(f"  output {a}-{bb - 1}: {n}/{bb - a} measured")
+    allp, filled = fill_gaps(good, args.max_gap)
+    print(f"filled {len(filled)} LEDs in gaps of up to {args.max_gap} along the wiring; "
+          f"{1000 - len(allp)} left unmapped")
+
+    with open(args.csv, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["led", "x_mm", "y_mm", "z_mm", "sigma_mm", "n_stations", "source"])
+        for l in range(1000):
+            if l in allp:
+                p = allp[l]
+                w.writerow([l, f"{p[0]:.1f}", f"{p[1]:.1f}", f"{p[2]:.1f}",
+                            f"{sig[l]:.1f}" if l in good else "", res.n_stations.get(l, 0) if l in good else "",
+                            "measured" if l in good else "filled"])
+    note = (f"Sweeps {args.sweeps} (2026-12-06 phase 2, 6 stations at {standoff:.0f} mm), bundle-adjusted with "
+            f"provisional board calibrations ({args.calib_dir}).")
+    write_header(args.header, allp, set(good), filled, note)
+    print(f"wrote {args.csv} and {args.header}")
+    with conn:
+        conn.execute(
+            "INSERT INTO bundle_runs (created_at, phase, sweeps, anchors_from, rms_px, dropped, details_json, notes) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (sweep_db.now_iso(), "round1", json.dumps(list(args.sweeps)), None, res.rms_px, res.dropped,
+             json.dumps({"stations": labels, "tree_frame": {"R": Rt.tolist(), "origin": origin.tolist()}}),
+             note))
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    c = sub.add_parser("calib")
+    c.add_argument("--boards", default="p2_*")
+    c.add_argument("--calib-dir", default=os.path.join(HERE, "calibration_round1"))
+    s = sub.add_parser("solve")
+    s.add_argument("--sweeps", type=int, nargs="+", required=True)
+    s.add_argument("--db", default=sweep_db.DEFAULT_DB_PATH)
+    s.add_argument("--calib-dir", default=os.path.join(HERE, "calibration_round1"))
+    s.add_argument("--focal-prior", type=float, default=0.03, help="relative; the board views are few")
+    s.add_argument("--centre-prior-px", type=float, default=25.0)
+    s.add_argument("--rig-prior-mrad", type=float, default=10.0)
+    s.add_argument("--max-sigma", type=float, default=25.0)
+    s.add_argument("--max-radius", type=float, default=900.0)
+    s.add_argument("--max-gap", type=int, default=6)
+    s.add_argument("--csv", default=os.path.join(HERE, "positions_round1.csv"))
+    s.add_argument("--header", default=os.path.join(HERE, "generated_pos_config_round1.hpp"))
+    args = p.parse_args()
+    {"calib": cmd_calib, "solve": cmd_solve}[args.cmd](args)
+
+
+if __name__ == "__main__":
+    main()
