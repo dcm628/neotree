@@ -395,6 +395,67 @@ def fill_gaps(pts, max_gap):
     return out, set(filled)
 
 
+def led_report(path, b, res, labels, Rt, origin, pts, good, sig, max_gap):
+    """Per-LED diagnostics, for choosing what a targeted sweep should go after:
+    status, position (tree frame), sigma, sightings kept/rejected and how well
+    they fit, which stations saw it, and the distance to each wiring neighbour."""
+    r = b._residuals(b.x, np.ones(len(b.mask), bool))[:2 * len(b.mask)].reshape(-1, 2)
+    err = np.linalg.norm(r, axis=1)
+    o = b.obs
+    st_name = [l.rsplit(" at ", 1)[-1] if " at " in l else l for l in labels]
+    Rc, tc = b._camera_transforms(res.station_R, res.station_t, res.rig_delta)
+    cam_xyz = np.array([Rt @ (-Rc[c].T @ tc[c] - origin) for c in range(len(Rc))])
+    allp, filled = fill_gaps(good, max_gap)
+    with open(path, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["led", "status", "x_mm", "y_mm", "z_mm", "radius_mm", "angle_deg", "sigma_mm", "n_stations",
+                    "n_cams", "kept", "rejected", "rms_px", "max_px", "seen_from", "prev_mm", "next_mm",
+                    "solved_vs_filled_mm"])
+        for l in range(1000):
+            m = o.led == l
+            kept = m & b.mask
+            e = err[kept]
+            cams = sorted({(int(s), int(c)) for s, c in zip(o.station[kept], o.cam[kept])})
+            seen = " ".join(f"{st_name[s]}{'bt'[c]}" for s, c in cams)
+            if l in good:
+                status = "measured"
+            elif l in filled:
+                status = "filled"
+            elif l in pts:
+                status = "dropped"
+            elif l in b.single_sighting:
+                status = "one-camera"
+            else:
+                status = "unseen" if not m.any() else "unplaced"
+            p = allp.get(l, pts.get(l))
+            nb = []
+            for j in (l - 1, l + 1):
+                same = any(a <= min(l, j) and max(l, j) < bb for a, bb in LINES)
+                nb.append(f"{np.linalg.norm(allp[l] - allp[j]):.0f}" if same and l in allp and j in allp else "")
+            row = [l, status]
+            if p is not None:
+                row += [f"{p[0]:.0f}", f"{p[1]:.0f}", f"{p[2]:.0f}", f"{math.hypot(p[0], p[1]):.0f}",
+                        f"{math.degrees(math.atan2(p[1], p[0])) % 360:.0f}"]
+            else:
+                row += [""] * 5
+            row += [f"{sig[l]:.1f}" if l in sig and sig[l] < 1e5 else "", res.n_stations.get(l, ""), len(cams),
+                    int(kept.sum()), int((m & ~b.mask).sum()),
+                    f"{np.sqrt(np.mean(e ** 2)):.2f}" if len(e) else "", f"{e.max():.2f}" if len(e) else "",
+                    seen] + nb
+            # A solve the filter threw out: how far it was from where the wiring fill put the LED.
+            row.append(f"{np.linalg.norm(pts[l] - allp[l]):.0f}" if l in pts and l in filled else "")
+            w.writerow(row)
+    with open(os.path.splitext(path)[0] + "_cameras.csv", "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["station", "camera", "x_mm", "y_mm", "z_mm", "angle_deg", "distance_mm"])
+        for s_, name in enumerate(st_name):
+            for c in (0, 1):
+                p = cam_xyz[2 * s_ + c]
+                w.writerow([name, "bottom" if c == 0 else "top", f"{p[0]:.0f}", f"{p[1]:.0f}", f"{p[2]:.0f}",
+                            f"{math.degrees(math.atan2(p[1], p[0])) % 360:.0f}", f"{math.hypot(p[0], p[1]):.0f}"])
+    print(f"wrote {path} and its _cameras.csv")
+
+
 def cyl(p):
     x, y, z = p
     r = int(math.sqrt(x * x + y * y))
@@ -580,6 +641,8 @@ def cmd_solve(args):
         print(f"  output {a}-{bb - 1}: {n}/{bb - a} measured")
     scale_report(b, res, rigs, good, standoff)
     station_distances(b, res, labels, Rt, origin, good)
+    if args.report:
+        led_report(args.report, b, res, labels, Rt, origin, pts, good, sig, args.max_gap)
     if args.no_write:
         return
     allp, filled = fill_gaps(good, args.max_gap)
@@ -634,6 +697,9 @@ def main():
     s.add_argument("--share-intrinsics", action="store_true",
                    help="one set of intrinsics per physical camera (serial + focus) across setups")
     s.add_argument("--no-write", action="store_true", help="report only: no CSV, header or DB row")
+    s.add_argument("--report", default=None, metavar="CSV",
+                   help="write per-LED diagnostics (status, sigma, sightings and their fit, stations, neighbour "
+                        "distances) here, and the cameras' positions to <name>_cameras.csv")
     s.add_argument("--core", action="store_true",
                    help="report only: refit the cameras on the most certain LEDs alone (and random halves of them) "
                         "and compare the map's size with the full fit")
